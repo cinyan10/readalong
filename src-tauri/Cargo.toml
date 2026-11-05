@@ -4,6 +4,11 @@ version = "0.1.0"
 description = "A local desktop reader for imported books."
 authors = ["Cinyan10"]
 edition = "2021"
+default-run = "readalong"
+
+[[bin]]
+name = "readalong-cli"
+path = "src/bin/readalong-cli.rs"
 
 [lib]
 name = "readalong_lib"

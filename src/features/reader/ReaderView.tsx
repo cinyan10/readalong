@@ -17,6 +17,7 @@ import {
   addWordlistEntry,
   deleteWordlistEntry,
   generatePartAudio,
+  getTtsRevision,
   getChapter,
   getPartAlignment,
   getPartAudio,
@@ -1630,6 +1631,7 @@ export function ReaderView({
           startedAt: Date.now(),
         });
 
+        const ttsRevision = await getTtsRevision(bookId);
         let completedEffort = 0;
         for (let index = 0; index < items.length; index += 1) {
           if (audioQueueRunRef.current !== runId) {
@@ -1661,6 +1663,7 @@ export function ReaderView({
             item.partIndex,
             false,
             audioGenerationSpeed,
+            ttsRevision,
           );
           const selectedPart = selectedPartRef.current;
           if (payload.chapter_index === selectedPart.chapterIndex && payload.part_index === selectedPart.partIndex) {

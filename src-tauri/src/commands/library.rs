@@ -85,7 +85,7 @@ fn part_audio_is_available(
         book_id,
         part.chapter_index,
         part.part_index,
-        DEFAULT_AUDIO_VOICE,
+        &audio_voice(connection, book_id).map_err(|e| anyhow::anyhow!(e))?,
     )?
     .is_some_and(|audio| Path::new(&audio.audio_path).exists()))
 }

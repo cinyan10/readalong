@@ -32,3 +32,5 @@ include!("audio.rs");
 include!("progress.rs");
 include!("prefetch.rs");
 include!("audio_worker.rs");
+include!("tts.rs");
+include!("audio_cli.rs");

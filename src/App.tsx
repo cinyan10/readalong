@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { clearBookAudio, completeAppExit, generatePartAudio, importBooks, listBooks, listMissingBookAudioParts } from "@/lib/api";
+import { clearBookAudio, completeAppExit, generatePartAudio, getTtsRevision, importBooks, listBooks, listMissingBookAudioParts } from "@/lib/api";
 import { errorMessage } from "@/lib/errors";
 import type { BookAudioPart, BookSummary } from "@/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -131,7 +131,9 @@ function App() {
         }
         activeAudioBookIdRef.current = book.id;
         let parts: BookAudioPart[];
+        let ttsRevision: string;
         try {
+          ttsRevision = await getTtsRevision(book.id);
           parts = await listMissingBookAudioParts(book.id);
         } catch (error) {
           toast.error(`Unable to prepare audio for ${book.title}.`, {
@@ -172,7 +174,7 @@ function App() {
               : current,
           );
           try {
-            await generatePartAudio(book.id, part.chapter_index, part.part_index, false, audioGenerationSpeed);
+            await generatePartAudio(book.id, part.chapter_index, part.part_index, false, audioGenerationSpeed, ttsRevision);
             completedParts += 1;
             setAudioQueueStatus((current) =>
               current ? { ...current, completedParts, currentPartPercent: 0 } : current,
@@ -329,7 +331,7 @@ function App() {
   if (view.kind === "settings") {
     return (
       <TooltipProvider>
-        <SettingsView onBack={() => setView({ kind: "library" })} />
+        <SettingsView onBack={() => { void refreshLibrary(); setView({ kind: "library" }); }} />
       </TooltipProvider>
     );
   }

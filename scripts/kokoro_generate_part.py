@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -75,6 +76,9 @@ def main() -> None:
     request = json.loads(args.request.read_text(encoding="utf-8"))
     voice = request.get("voice") or DEFAULT_VOICE
     speed = float(request.get("speed") or 0.95)
+    pause_seconds = float(request.get("paragraph_pause_seconds", 0.22))
+    if not math.isfinite(pause_seconds) or not 0 <= pause_seconds <= 5:
+        raise ValueError("Paragraph pause must be between 0 and 5 seconds.")
     part_output_path = Path(request["part_output_path"])
     paragraphs: list[dict[str, Any]] = request["paragraphs"]
 
@@ -86,7 +90,7 @@ def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = KModel(repo_id=REPO_ID).to(device).eval()
     pipeline = KPipeline(lang_code="b", repo_id=REPO_ID, model=model)
-    silence = np.zeros(int(SAMPLE_RATE * 0.22), dtype=np.float32)
+    silence = np.zeros(round(SAMPLE_RATE * pause_seconds), dtype=np.float32)
 
     rendered: list[dict[str, Any]] = []
     part_chunks: list[np.ndarray] = []

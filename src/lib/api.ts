@@ -165,6 +165,12 @@ export function generateAudioPreview(speed: number) {
   return invoke<AudioPreviewPayload>("generate_audio_preview", { speed });
 }
 
+export type TtsSettings = { url: string; token: string; engine: "qwen" | "kokoro" };
+export function getTtsSettings() { return invoke<TtsSettings>("get_tts_settings"); }
+export function getTtsRevision(bookId: number) { return invoke<string>("get_tts_revision", { bookId }); }
+export function saveTtsSettings(settings: TtsSettings) { return invoke<void>("save_tts_settings", { settings }); }
+export function checkTtsConnection(settings: TtsSettings) { return invoke<string>("check_tts_connection", { settings }); }
+
 export function getPartAlignment(bookId: number, chapterIndex: number, partIndex: number) {
   return invoke<PartAlignmentPayload | null>("get_part_alignment", { bookId, chapterIndex, partIndex });
 }
@@ -175,6 +181,7 @@ export function generatePartAudio(
   partIndex: number,
   regenerate: boolean,
   speed: number,
+  expectedTtsRevision?: string,
 ) {
   return invoke<PartAudioPayload>("generate_part_audio", {
     bookId,
@@ -182,6 +189,7 @@ export function generatePartAudio(
     partIndex,
     regenerate,
     speed,
+    expectedTtsRevision,
   });
 }
 

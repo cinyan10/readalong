@@ -28,6 +28,10 @@ pub struct ExitState {
     approved: AtomicBool,
 }
 
+pub fn run_cli(args: Vec<String>) -> Result<(), String> {
+    commands::run_cli(args)
+}
+
 #[tauri::command]
 fn complete_app_exit(app: tauri::AppHandle, exit_state: tauri::State<'_, ExitState>) {
     exit_state.approved.store(true, Ordering::SeqCst);
@@ -159,6 +163,10 @@ pub fn run() {
             commands::get_part_audio,
             commands::clear_book_audio,
             commands::generate_audio_preview,
+            commands::get_tts_settings,
+            commands::get_tts_revision,
+            commands::save_tts_settings,
+            commands::check_tts_connection,
             commands::get_part_alignment,
             commands::generate_part_audio,
             commands::sync_part_alignment,

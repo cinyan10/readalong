@@ -14,7 +14,7 @@ pub fn get_part_audio(
         book_id,
         chapter_index,
         part_index,
-        DEFAULT_AUDIO_VOICE,
+        &audio_voice(&connection, book_id)?,
     )
     .map_err(|error| error.to_string())?;
     Ok(audio.filter(|payload| Path::new(&payload.audio_path).exists()))
@@ -25,6 +25,7 @@ pub async fn generate_audio_preview(
     speed: f64,
     state: State<'_, AppState>,
 ) -> Result<AudioPreviewPayload, String> {
+    let _job = AudioJobLock::acquire(&state.data_dir)?;
     if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
         return Err("Audio speed must be between 0.5 and 2.0.".to_string());
     }
@@ -32,18 +33,20 @@ pub async fn generate_audio_preview(
 
     const PREVIEW_TEXT: &str =
         "A quiet morning is the perfect time to open a book and discover somewhere new.";
+    let settings = read_tts_settings(&state.data_dir)?;
+    let preview_voice = if settings.url.is_empty() { DEFAULT_AUDIO_VOICE.to_string() } else { format!("remote-{}", settings.engine) };
     let output_dir = state
         .data_dir
         .join("audio")
         .join("previews")
-        .join(DEFAULT_AUDIO_VOICE)
+        .join(&preview_voice)
         .join(format!("speed-{:03}", (speed * 100.0).round() as u32));
     fs::create_dir_all(&output_dir).map_err(|error| error.to_string())?;
 
     let request_path = output_dir.join("request.json");
     let response_path = output_dir.join("response.json");
     let request = GeneratorRequest {
-        voice: DEFAULT_AUDIO_VOICE.to_string(),
+        voice: preview_voice,
         speed,
         part_output_path: path_to_string(output_dir.join("preview.wav")),
         paragraphs: vec![GeneratorRequestParagraph {
@@ -54,7 +57,7 @@ pub async fn generate_audio_preview(
     };
     fs::write(
         &request_path,
-        serde_json::to_vec_pretty(&request).map_err(|error| error.to_string())?,
+        generator_request_json(&request, &state.data_dir, None)?,
     )
     .map_err(|error| error.to_string())?;
 
@@ -68,7 +71,7 @@ pub async fn generate_audio_preview(
         )
     })
     .await
-    .map_err(|error| format!("Kokoro preview task failed: {error}"))??;
+    .map_err(|error| format!("Audio preview task failed: {error}"))??;
 
     let response: GeneratorResponse = serde_json::from_slice(
         &fs::read(&response_path)
@@ -101,7 +104,7 @@ pub fn get_part_alignment(
         book_id,
         chapter_index,
         part_index,
-        DEFAULT_AUDIO_VOICE,
+        &audio_voice(&connection, book_id)?,
     )
     .map_err(|error| error.to_string())
 }
@@ -114,6 +117,17 @@ pub async fn sync_part_alignment(
     regenerate: bool,
     state: State<'_, AppState>,
 ) -> Result<PartAlignmentPayload, String> {
+    let _job = AudioJobLock::acquire(&state.data_dir)?;
+    sync_part_alignment_inner(book_id, chapter_index, part_index, regenerate, &state).await
+}
+
+async fn sync_part_alignment_inner(
+    book_id: i64,
+    chapter_index: i64,
+    part_index: i64,
+    regenerate: bool,
+    state: &AppState,
+) -> Result<PartAlignmentPayload, String> {
     let _generation_guard = state.audio_generation.lock().await;
     if !regenerate {
         let connection = state
@@ -125,7 +139,7 @@ pub async fn sync_part_alignment(
             book_id,
             chapter_index,
             part_index,
-            DEFAULT_AUDIO_VOICE,
+            &audio_voice(&connection, book_id)?,
         )
         .map_err(|error| error.to_string())?
         {
@@ -143,7 +157,7 @@ pub async fn sync_part_alignment(
             book_id,
             chapter_index,
             part_index,
-            DEFAULT_AUDIO_VOICE,
+            &audio_voice(&connection, book_id)?,
         )
         .map_err(|error| error.to_string())?
         .filter(|payload| Path::new(&payload.audio_path).exists())
@@ -155,7 +169,7 @@ pub async fn sync_part_alignment(
             book_id,
             chapter_index,
             part_index,
-            DEFAULT_AUDIO_VOICE,
+            &audio_voice(&connection, book_id)?,
         )
         .map_err(|error| error.to_string())?;
         (audio, paragraphs, generated_paragraphs)
@@ -187,8 +201,24 @@ pub async fn generate_part_audio(
     part_index: i64,
     regenerate: bool,
     speed: f64,
+    expected_tts_revision: Option<String>,
     state: State<'_, AppState>,
     window: Window,
+) -> Result<PartAudioPayload, String> {
+    let _job = AudioJobLock::acquire(&state.data_dir)?;
+    generate_part_audio_inner(book_id, chapter_index, part_index, regenerate, speed,
+        expected_tts_revision, &state, Some(window)).await
+}
+
+async fn generate_part_audio_inner(
+    book_id: i64,
+    chapter_index: i64,
+    part_index: i64,
+    regenerate: bool,
+    speed: f64,
+    expected_tts_revision: Option<String>,
+    state: &AppState,
+    window: Option<Window>,
 ) -> Result<PartAudioPayload, String> {
     if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
         return Err("Audio speed must be between 0.5 and 2.0.".to_string());
@@ -199,13 +229,18 @@ pub async fn generate_part_audio(
             .db
             .lock()
             .map_err(|_| "Database lock failed.".to_string())?;
+        if let Some(expected) = expected_tts_revision {
+            if expected != tts_revision(&connection, &state.data_dir, book_id)? {
+                return Err("Audio settings or the voice plan changed. Restart the queue to use the new settings.".into());
+            }
+        }
         if !regenerate {
             if let Some(audio) = db::get_part_audio(
                 &connection,
                 book_id,
                 chapter_index,
                 part_index,
-                DEFAULT_AUDIO_VOICE,
+                &audio_voice(&connection, book_id)?,
             )
             .map_err(|error| error.to_string())?
             .filter(|payload| Path::new(&payload.audio_path).exists())
@@ -242,13 +277,18 @@ pub async fn generate_part_audio(
         return Err("No paragraphs found for this part.".to_string());
     }
 
+    let voice = {
+        let connection = state.db.lock().map_err(|_| "Database lock failed.".to_string())?;
+        audio_voice(&connection, book_id)?
+    };
+    let remote = !read_tts_settings(&state.data_dir)?.url.is_empty();
     let output_dir = state
         .data_dir
         .join("audio")
         .join(format!("book-{book_id}"))
         .join(format!("chapter-{chapter_index}"))
         .join(format!("part-{part_index}"))
-        .join(DEFAULT_AUDIO_VOICE);
+        .join(&voice);
     fs::create_dir_all(&output_dir).map_err(|error| error.to_string())?;
 
     let request_path = output_dir.join("request.json");
@@ -259,9 +299,10 @@ pub async fn generate_part_audio(
     if part_index == 0 {
         let title = chapter_title.trim();
         if !title.is_empty() {
-            let tts_text = tts_pronunciation_text(title);
+            let tts_text = if remote { title.to_string() } else { tts_pronunciation_text(title) };
             let block_index = title_audio_block_index(chapter_index);
-            paragraph_hashes.insert(block_index, hash_audio_text(&tts_text, speed));
+            let hash_text = if voice.starts_with("remote-kokoro-") { tts_pronunciation_text(&tts_text) } else { tts_text.clone() };
+            paragraph_hashes.insert(block_index, hash_audio_text(&hash_text, speed));
             request_paragraphs.push(GeneratorRequestParagraph {
                 block_index,
                 text: tts_text,
@@ -270,8 +311,9 @@ pub async fn generate_part_audio(
         }
     }
     request_paragraphs.extend(paragraphs.iter().map(|paragraph| {
-        let tts_text = tts_pronunciation_text(&paragraph.text);
-        let text_hash = hash_audio_text(&tts_text, speed);
+        let tts_text = if remote { paragraph.text.clone() } else { tts_pronunciation_text(&paragraph.text) };
+        let hash_text = if voice.starts_with("remote-kokoro-") { tts_pronunciation_text(&tts_text) } else { tts_text.clone() };
+        let text_hash = hash_audio_text(&hash_text, speed);
         paragraph_hashes.insert(paragraph.block_index, text_hash);
         GeneratorRequestParagraph {
             block_index: paragraph.block_index,
@@ -283,20 +325,21 @@ pub async fn generate_part_audio(
     }));
 
     let request = GeneratorRequest {
-        voice: DEFAULT_AUDIO_VOICE.to_string(),
+        voice: voice.clone(),
         speed,
         part_output_path: path_to_string(part_output_path),
         paragraphs: request_paragraphs,
     };
     fs::write(
         &request_path,
-        serde_json::to_vec_pretty(&request).map_err(|error| error.to_string())?,
+        generator_request_json(&request, &state.data_dir, Some(book_id))?,
     )
     .map_err(|error| error.to_string())?;
 
     let generator_request_path = request_path.clone();
     let generator_response_path = response_path.clone();
     let generator_window = window.clone();
+    let progress_dir = state.data_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         run_kokoro_generator(
             &generator_request_path,
@@ -312,7 +355,8 @@ pub async fn generate_part_audio(
                     _ => 0.0,
                 };
                 emit_audio_generation_progress(
-                    &generator_window,
+                    generator_window.as_ref(),
+                    &progress_dir,
                     book_id,
                     chapter_index,
                     part_index,
@@ -325,7 +369,7 @@ pub async fn generate_part_audio(
         )
     })
     .await
-    .map_err(|error| format!("Kokoro generation task failed: {error}"))??;
+    .map_err(|error| format!("Audio generation task failed: {error}"))??;
 
     let response: GeneratorResponse = serde_json::from_slice(
         &fs::read(&response_path)
@@ -367,7 +411,7 @@ pub async fn generate_part_audio(
             book_id,
             chapter_index,
             part_index,
-            DEFAULT_AUDIO_VOICE,
+            &saved.voice,
         )
         .map_err(|error| error.to_string())?;
         saved
@@ -424,7 +468,8 @@ pub async fn generate_part_audio(
         }
     };
     emit_audio_generation_progress(
-        &window,
+        window.as_ref(),
+        &state.data_dir,
         book_id,
         chapter_index,
         part_index,
@@ -438,6 +483,7 @@ pub async fn generate_part_audio(
 
 #[tauri::command]
 pub async fn clear_book_audio(book_id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    let _job = AudioJobLock::acquire(&state.data_dir)?;
     let _generation_guard = state.audio_generation.try_lock()
         .map_err(|_| "Wait for audio generation or word syncing to finish before clearing audio.".to_string())?;
     let database = Arc::clone(&state.db);

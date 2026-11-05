@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { ThemeModeControl } from "@/components/ThemeModeControl";
 import { ReaderWidthControl } from "@/components/ReaderWidthControl";
 import { Button } from "@/components/ui/button";
-import { generateAudioPreview } from "@/lib/api";
+import { generateAudioPreview, getTtsSettings, saveTtsSettings, checkTtsConnection, type TtsSettings } from "@/lib/api";
 import { errorMessage } from "@/lib/errors";
 import {
   AUDIO_GENERATION_SPEED_STEP,
@@ -29,6 +29,19 @@ export function SettingsView({ onBack }: { onBack: () => void }) {
   const { audioGenerationSpeed, setAudioGenerationSpeed } = useSettings();
   const [preview, setPreview] = useState<AudioPreviewPayload | null>(null);
   const [generatingPreview, setGeneratingPreview] = useState(false);
+  const [server, setServer] = useState<TtsSettings>({ url: "", token: "", engine: "qwen" });
+  const [savingServer, setSavingServer] = useState(false);
+  useEffect(() => { void getTtsSettings().then(setServer).catch((error) => toast.error(errorMessage(error, "Unable to load audio server settings."))); }, []);
+  const saveServer = async (check: boolean) => {
+    setSavingServer(true);
+    try {
+      if (check) toast.success(await checkTtsConnection(server));
+      await saveTtsSettings(server);
+      setPreview(null);
+      if (!check) toast.success("Audio server settings saved.");
+    } catch (error) { toast.error(errorMessage(error, "Unable to save audio server settings.")); }
+    finally { setSavingServer(false); }
+  };
   const percentage = Math.round(audioGenerationSpeed * 100);
 
   useEffect(() => {
@@ -82,6 +95,13 @@ export function SettingsView({ onBack }: { onBack: () => void }) {
         </div>
 
         <div className="border-y">
+          <div className="grid gap-4 border-b py-6">
+            <div><h3 className="m-0 text-sm font-semibold">Audio server</h3><p className="mt-1 text-sm text-muted-foreground">Use your PC for character voices. Leave the address empty to use local Kokoro.</p></div>
+            <label className="grid gap-1 text-sm">Server address<input className="rounded-md border bg-background px-3 py-2" type="url" placeholder="http://192.168.31.217:8765" value={server.url} onChange={(e) => setServer({ ...server, url: e.target.value.trim() })} /></label>
+            <label className="grid gap-1 text-sm">Access token<input className="rounded-md border bg-background px-3 py-2" type="password" autoComplete="off" value={server.token} onChange={(e) => setServer({ ...server, token: e.target.value })} /></label>
+            <label className="grid gap-1 text-sm">Engine<select className="rounded-md border bg-background px-3 py-2" value={server.engine} onChange={(e) => setServer({ ...server, engine: e.target.value as TtsSettings["engine"] })}><option value="qwen">Qwen — designed character voices</option><option value="kokoro">Kokoro — stock character voices</option></select></label>
+            <div className="flex gap-2"><Button disabled={savingServer} onClick={() => void saveServer(false)}>Save server</Button><Button variant="secondary" disabled={savingServer || !server.url} onClick={() => void saveServer(true)}>Test and save</Button></div>
+          </div>
           <div className="flex items-start justify-between gap-6 py-6">
             <div className="min-w-0">
               <h3 className="m-0 text-sm font-semibold">Generation speed</h3>
@@ -181,7 +201,7 @@ export function SettingsView({ onBack }: { onBack: () => void }) {
         </div>
 
         <div className="flex flex-col items-start justify-between gap-3 pt-4 sm:flex-row sm:items-center">
-          <p className="m-0 text-xs text-muted-foreground">Saved automatically on this device.</p>
+          <p className="m-0 text-xs text-muted-foreground">Reading preferences and speed are saved automatically.</p>
           <Button
             variant="ghost"
             size="sm"

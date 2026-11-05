@@ -74,10 +74,12 @@ struct AudioGenerationProgress {
     total: usize,
     percent: f64,
     stage: String,
+    updated_at: String,
 }
 
 fn emit_audio_generation_progress(
-    window: &Window,
+    window: Option<&Window>,
+    data_dir: &Path,
     book_id: i64,
     chapter_index: i64,
     part_index: i64,
@@ -86,9 +88,7 @@ fn emit_audio_generation_progress(
     percent: f64,
     stage: &str,
 ) {
-    let _ = window.emit(
-        "part-audio-progress",
-        AudioGenerationProgress {
+    let progress = AudioGenerationProgress {
             book_id,
             chapter_index,
             part_index,
@@ -96,12 +96,23 @@ fn emit_audio_generation_progress(
             total,
             percent: percent.clamp(0.0, 100.0),
             stage: stage.to_string(),
-        },
-    );
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+    if let Ok(bytes) = serde_json::to_vec(&progress) {
+        let temporary = data_dir.join("audio-progress.tmp");
+        if fs::write(&temporary, bytes).is_ok() {
+            let _ = fs::rename(temporary, data_dir.join("audio-progress.json"));
+        }
+    }
+    if let Some(window) = window {
+        let _ = window.emit("part-audio-progress", &progress);
+    } else {
+        println!("{}", serde_json::to_string(&progress).unwrap_or_default());
+    }
 }
 
 async fn run_and_store_part_alignment(
-    state: &State<'_, AppState>,
+    state: &AppState,
     book_id: i64,
     chapter_index: i64,
     part_index: i64,
@@ -234,7 +245,7 @@ fn cached_audio_matches_current_format(
         if !Path::new(&generated.audio_path).exists()
             || generated.text_hash
                 != hash_audio_text(
-                    &tts_pronunciation_text(&paragraph.text),
+                    &if voice.starts_with("remote-qwen-") { paragraph.text.clone() } else { tts_pronunciation_text(&paragraph.text) },
                     speed,
                 )
         {
@@ -258,7 +269,7 @@ fn cached_audio_matches_current_format(
         .is_some_and(|paragraph| {
             Path::new(&paragraph.audio_path).exists()
                 && paragraph.text_hash
-                    == hash_audio_text(&tts_pronunciation_text(title), speed)
+                    == hash_audio_text(&if voice.starts_with("remote-qwen-") { title.to_string() } else { tts_pronunciation_text(title) }, speed)
         }))
 }
 
@@ -330,8 +341,9 @@ where
 {
     let repo_root = repo_root();
     let python_path = worker_python_path(&repo_root);
-    let script_path = std::env::var_os("READALONG_KOKORO_SCRIPT")
-        .map(PathBuf::from)
+    let remote = serde_json::from_slice::<serde_json::Value>(&fs::read(request_path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?.get("remote").is_some();
+    let script_path = if remote { Some(repo_root.join("scripts").join("remote_generate_part.py")) } else { std::env::var_os("READALONG_KOKORO_SCRIPT").map(PathBuf::from) }
         .unwrap_or_else(|| repo_root.join("scripts").join("kokoro_generate_part.py"));
 
     if !python_path.exists() {
@@ -342,7 +354,7 @@ where
     }
     if !script_path.exists() {
         return Err(format!(
-            "Kokoro generator script not found at {}. Set READALONG_KOKORO_SCRIPT if it lives elsewhere.",
+            "Audio generation script not found at {}. Check the Python worker installation.",
             script_path.display()
         ));
     }
@@ -353,19 +365,26 @@ where
         .arg(request_path)
         .arg("--response")
         .arg(response_path)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Unable to start Kokoro generator: {error}"))?;
+        .map_err(|error| format!("Unable to start audio generator: {error}"))?;
+
+    let mut worker_input = child.stdin.take().ok_or("Unable to open worker input.")?;
+    let request_value: serde_json::Value = serde_json::from_slice(&fs::read(request_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let cancel_path = request_value["cancel_path"].as_str().map(PathBuf::from);
+    let remote_settings = request_value.get("remote").and_then(|r| r["settings_path"].as_str())
+        .map(|path| Path::new(path).parent().ok_or("Invalid audio settings path.".to_string()).and_then(read_tts_settings)).transpose()?;
 
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| "Unable to read Kokoro generator stdout.".to_string())?;
+        .ok_or_else(|| "Unable to read audio generator stdout.".to_string())?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| "Unable to read Kokoro generator stderr.".to_string())?;
+        .ok_or_else(|| "Unable to read audio generator stderr.".to_string())?;
     let stderr_reader = thread::spawn(move || {
         let mut details = String::new();
         let mut reader = BufReader::new(stderr);
@@ -375,8 +394,25 @@ where
 
     let mut stdout_details = Vec::new();
     for line in BufReader::new(stdout).lines() {
+        if cancel_path.as_ref().is_some_and(|path| path.exists()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_reader.join();
+            return Err("Audio generation stopped. Completed segments are saved; run audio generate to resume.".into());
+        }
         let line =
-            line.map_err(|error| format!("Unable to read Kokoro generator output: {error}"))?;
+            line.map_err(|error| format!("Unable to read audio generator output: {error}"))?;
+        if let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) {
+            if message["event"] == "tts_http" {
+                let reply = remote_settings.as_ref().ok_or("Audio server settings unavailable.".to_string())
+                    .and_then(|settings| tts_http_request(settings, &message, &request_path.with_file_name("tts-http-response.tmp")))
+                    .unwrap_or_else(|error| serde_json::json!({"error":error}));
+                use std::io::Write;
+                writeln!(worker_input, "{}", reply).map_err(|e| e.to_string())?;
+                worker_input.flush().map_err(|e| e.to_string())?;
+                continue;
+            }
+        }
         if let Ok(progress) = serde_json::from_str::<GeneratorProgressLine>(&line) {
             if progress.event == "progress" {
                 on_progress(progress);
@@ -388,7 +424,7 @@ where
 
     let status = child
         .wait()
-        .map_err(|error| format!("Unable to wait for Kokoro generator: {error}"))?;
+        .map_err(|error| format!("Unable to wait for audio generator: {error}"))?;
     let stderr = stderr_reader.join().unwrap_or_default();
 
     if status.success() {
@@ -400,7 +436,7 @@ where
     } else {
         stderr.trim().to_string()
     };
-    Err(format!("Kokoro generation failed: {details}"))
+    Err(format!("Audio generation failed: {details}"))
 }
 
 fn repo_root() -> PathBuf {
@@ -428,7 +464,7 @@ fn hash_text(text: &str) -> String {
 }
 
 fn hash_audio_text(text: &str, speed: f64) -> String {
-    hash_text(&format!("speed={speed:.2}\n{text}"))
+    hash_text(&format!("speed={speed:.2}\nparagraph_pause_seconds={PARAGRAPH_SILENCE_SECONDS:.2}\n{text}"))
 }
 
 fn tts_pronunciation_text(text: &str) -> String {
@@ -602,6 +638,14 @@ mod tests {
         ];
 
         assert_eq!(leading_audio_offset_seconds(&paragraphs), 1.72);
+        let sources = vec![db::AudioParagraphSource { block_index: 42, text: "First.".into() },
+            db::AudioParagraphSource { block_index: 43, text: "Second.".into() }];
+        let mut paragraphs = paragraphs;
+        paragraphs.push(GeneratedAudioParagraph { block_index: 43, text_hash: String::new(),
+            audio_path: String::new(), duration_seconds: 2.0 });
+        let request = build_alignment_request(1, 4, 0, "voice", "part.wav", 7.16, &sources, &paragraphs).unwrap();
+        assert_eq!(request.paragraphs[0].offset_seconds, 1.72);
+        assert_eq!(request.paragraphs[1].offset_seconds, 4.94);
     }
 
     #[test]
