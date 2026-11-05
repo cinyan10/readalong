@@ -41,12 +41,12 @@ class PlanTests(unittest.TestCase):
                 calls = api.call_count
                 frames = read_wav((root / "part.wav").read_bytes())
                 paragraph = read_wav((root / "1.wav").read_bytes())
-                pause = bytes(5280 * 2)
+                pause = bytes(18000 * 2)
                 self.assertEqual(frames, paragraph + pause + paragraph + pause)
                 request["paragraph_pause_seconds"] = 1
                 second = render(request)
                 self.assertEqual(api.call_count, calls)
-                self.assertAlmostEqual(second["duration_seconds"] - first["duration_seconds"], 1.56)
+                self.assertAlmostEqual(second["duration_seconds"] - first["duration_seconds"], 0.5)
                 for value in (-1, 6, float("nan")):
                     request["paragraph_pause_seconds"] = value
                     with self.assertRaisesRegex(ValueError, "Paragraph pause"):

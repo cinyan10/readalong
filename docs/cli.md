@@ -12,7 +12,7 @@ bun run cli audio stop
 
 `generate` renders the whole book, reuses compatible completed parts and segments, and defaults to exactly 1×. Running it again resumes interrupted work. The installed plan selects the narrator and character voices; Angel Next Door currently uses Qwen's Emma-reference narrator, automatic language mode, and hiragana name aliases. Changing `--speed` separates segment caches and regenerates incompatible paragraph audio.
 
-Paragraphs have a 0.22-second pause for breathing room. Spacing changes use a separate render identity and alignment, while retaining compatible speech segments.
+Paragraphs have a 0.75-second pause for breathing room. Spacing changes use a separate render identity and alignment, while retaining compatible speech segments.
 
 Output is JSON. Generation emits one JSON object per progress event, including the chapter, part, paragraph counts, and timestamp. Errors go to stderr and return a nonzero exit code. `status` reports compatible completed parts, the latest saved progress, and the last CLI error. Server rejection details are retained so failures can be diagnosed without a disappearing toast. The token is read from the private settings file and is never included in CLI output.
 

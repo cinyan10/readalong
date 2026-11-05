@@ -637,15 +637,15 @@ mod tests {
             },
         ];
 
-        assert_eq!(leading_audio_offset_seconds(&paragraphs), 1.72);
+        assert_eq!(leading_audio_offset_seconds(&paragraphs), 2.25);
         let sources = vec![db::AudioParagraphSource { block_index: 42, text: "First.".into() },
             db::AudioParagraphSource { block_index: 43, text: "Second.".into() }];
         let mut paragraphs = paragraphs;
         paragraphs.push(GeneratedAudioParagraph { block_index: 43, text_hash: String::new(),
             audio_path: String::new(), duration_seconds: 2.0 });
-        let request = build_alignment_request(1, 4, 0, "voice", "part.wav", 7.16, &sources, &paragraphs).unwrap();
-        assert_eq!(request.paragraphs[0].offset_seconds, 1.72);
-        assert_eq!(request.paragraphs[1].offset_seconds, 4.94);
+        let request = build_alignment_request(1, 4, 0, "voice", "part.wav", 8.75, &sources, &paragraphs).unwrap();
+        assert_eq!(request.paragraphs[0].offset_seconds, 2.25);
+        assert_eq!(request.paragraphs[1].offset_seconds, 6.0);
     }
 
     #[test]

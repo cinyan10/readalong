@@ -444,7 +444,7 @@ mod tts_tests {
             String::from_utf8(generator_request_json(&request, &root, Some(1)).unwrap()).unwrap();
         assert!(!json.contains("test-secret"));
         assert!(json.contains("settings_path"));
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["paragraph_pause_seconds"], 0.22);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["paragraph_pause_seconds"], 0.75);
         assert_ne!(remote_audio_voice("qwen", b"revision two"), format!("remote-qwen-{}", hash_text("revision two")));
         drop(connection);
         fs::remove_dir_all(root).unwrap();

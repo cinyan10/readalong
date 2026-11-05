@@ -22,7 +22,7 @@ use crate::AppState;
 const DEFAULT_AUDIO_VOICE: &str = "bf_emma";
 #[cfg(test)]
 const DEFAULT_AUDIO_SPEED: f64 = 0.95;
-const PARAGRAPH_SILENCE_SECONDS: f64 = 0.22;
+const PARAGRAPH_SILENCE_SECONDS: f64 = 0.75;
 const TITLE_AUDIO_BLOCK_BASE: i64 = -1_000_000_000_000;
 
 include!("library.rs");

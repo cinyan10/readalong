@@ -18,7 +18,7 @@ from book_audio_plan import atomic_write, text_hash, validate_plan
 
 
 SAMPLE_RATE = 24000
-DEFAULT_PARAGRAPH_PAUSE_SECONDS = 0.22
+DEFAULT_PARAGRAPH_PAUSE_SECONDS = 0.75
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

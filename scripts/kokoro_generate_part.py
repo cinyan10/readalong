@@ -76,7 +76,7 @@ def main() -> None:
     request = json.loads(args.request.read_text(encoding="utf-8"))
     voice = request.get("voice") or DEFAULT_VOICE
     speed = float(request.get("speed") or 0.95)
-    pause_seconds = float(request.get("paragraph_pause_seconds", 0.22))
+    pause_seconds = float(request.get("paragraph_pause_seconds", 0.75))
     if not math.isfinite(pause_seconds) or not 0 <= pause_seconds <= 5:
         raise ValueError("Paragraph pause must be between 0 and 5 seconds.")
     part_output_path = Path(request["part_output_path"])
