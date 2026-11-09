@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { ThemeModeControl } from "@/components/ThemeModeControl";
+import { TextSizeControl } from "@/components/TextSizeControl";
 import { ReaderWidthControl } from "@/components/ReaderWidthControl";
 import { Button } from "@/components/ui/button";
 import { generateAudioPreview, getTtsSettings, saveTtsSettings, checkTtsConnection, type TtsSettings } from "@/lib/api";
@@ -75,6 +76,13 @@ export function SettingsView({ onBack }: { onBack: () => void }) {
       </header>
 
       <section className="mx-auto w-full max-w-3xl px-6 py-10 sm:py-14">
+        <div className="mb-10 flex flex-wrap items-center justify-between gap-4 border-b pb-6">
+          <div>
+            <h2 className="m-0 text-xl font-semibold tracking-tight">Reading text size</h2>
+            <p className="mt-1 text-sm leading-6 text-muted-foreground">Use ⌘/Ctrl + or − to adjust, and ⌘/Ctrl 0 to reset.</p>
+          </div>
+          <TextSizeControl />
+        </div>
         <div className="mb-10 flex flex-col gap-4 border-b pb-6">
           <div>
             <h2 className="m-0 text-xl font-semibold tracking-tight">Reading line length</h2>

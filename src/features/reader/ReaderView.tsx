@@ -62,6 +62,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ThemeModeControl } from "@/components/ThemeModeControl";
+import { TextSizeControl } from "@/components/TextSizeControl";
 import { ReaderWidthControl } from "@/components/ReaderWidthControl";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -2676,6 +2677,7 @@ export function ReaderView({
               <p className="truncate text-xs text-muted-foreground">{activeChapter?.title || chapter?.title || "Chapter"}</p>
             </div>
             <div className="flex items-center justify-end gap-2">
+              <TextSizeControl />
               {navAudioProgress ? <AudioNavProgress progress={navAudioProgress} /> : null}
               <Tooltip>
                 <TooltipTrigger asChild>

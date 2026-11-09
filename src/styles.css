@@ -905,7 +905,7 @@ svg {
 .reader-text {
   padding-top: 2rem;
   font-family: Georgia, "Times New Roman", serif;
-  font-size: 1.25rem;
+  font-size: var(--reader-text-size, 1.25rem);
   line-height: 1.85;
 }
 

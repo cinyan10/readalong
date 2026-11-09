@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { DEFAULT_TEXT_SIZE, normalizeTextSize, textSizeShortcut } from "./text-size";
 
 export const DEFAULT_AUDIO_GENERATION_SPEED = 0.95;
 export const MIN_AUDIO_GENERATION_SPEED = 0.5;
@@ -10,11 +11,14 @@ export const MAX_READER_WIDTH = 75;
 export const READER_WIDTH_STEP = 1;
 
 const audioSpeedStorageKey = "readalong:audio-generation-speed";
+const textSizeStorageKey = "readalong:text-size";
 const readerWidthStorageKey = "readalong:reader-line-length";
 
 type SettingsContextValue = {
   audioGenerationSpeed: number;
   setAudioGenerationSpeed: (speed: number) => void;
+  textSize: number;
+  setTextSize: (size: number) => void;
   readerWidth: number;
   setReaderWidth: (width: number) => void;
 };
@@ -41,6 +45,11 @@ function normalizeReaderWidth(width: number) {
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const [audioGenerationSpeed, setAudioGenerationSpeedState] = useState(storedAudioSpeed);
+  const [textSize, setTextSizeState] = useState(() => {
+    const stored = window.localStorage.getItem(textSizeStorageKey);
+    return stored === null ? DEFAULT_TEXT_SIZE : normalizeTextSize(Number(stored));
+  });
+  const setTextSize = useCallback((size: number) => setTextSizeState(normalizeTextSize(size)), []);
   const [readerWidth, setReaderWidthState] = useState(() => {
     const stored = window.localStorage.getItem(readerWidthStorageKey);
     return stored === null ? DEFAULT_READER_WIDTH : normalizeReaderWidth(Number(stored));
@@ -48,14 +57,29 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   const setReaderWidth = useCallback((width: number) => setReaderWidthState(normalizeReaderWidth(width)), []);
 
   useEffect(() => {
+    window.localStorage.setItem(textSizeStorageKey, String(textSize));
+    document.documentElement.style.setProperty("--reader-text-size", `${1.25 * textSize / 100}rem`);
     window.localStorage.setItem(readerWidthStorageKey, String(readerWidth));
     document.documentElement.style.setProperty("--reader-width", `${readerWidth}ch`);
     window.dispatchEvent(new Event("resize"));
-  }, [readerWidth]);
+  }, [textSize, readerWidth]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const action = textSizeShortcut(event);
+      if (!action) return;
+      event.preventDefault();
+      setTextSizeState((size) => action === "reset" ? DEFAULT_TEXT_SIZE : normalizeTextSize(size + (action === "increase" ? 10 : -10)));
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   const value = useMemo(
     () => ({
       audioGenerationSpeed,
+      textSize,
+      setTextSize,
       readerWidth,
       setReaderWidth,
       setAudioGenerationSpeed: (speed: number) => {
@@ -64,7 +88,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         setAudioGenerationSpeedState(normalized);
       },
     }),
-    [audioGenerationSpeed, readerWidth, setReaderWidth],
+    [audioGenerationSpeed, textSize, setTextSize, readerWidth, setReaderWidth],
   );
 
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
