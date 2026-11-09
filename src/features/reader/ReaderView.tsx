@@ -112,6 +112,7 @@ import {
   formatDuration,
   isEditableTarget,
   readingProgressPercent,
+  readerNavigationTarget,
   restoreScrollPosition,
   scheduleScrollRestore,
   shouldIgnorePlaybackShortcut,
@@ -2386,6 +2387,45 @@ export function ReaderView({
     },
     [partAudio, seekToRelativeToken, stopWordPreview, timedTokensByKey],
   );
+
+  useEffect(() => {
+    const handleNavigationShortcut = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented || event.repeat || event.isComposing ||
+        event.metaKey || event.ctrlKey || event.altKey || event.shiftKey ||
+        shouldIgnorePlaybackShortcut(event.target) ||
+        lookupDialog || dialogImage || exitDialogOpen ||
+        wordContextMenu || selectionContextMenu || chapterContextMenu ||
+        document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')
+      ) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+      if (!["arrowleft", "arrowright", "arrowup", "arrowdown", "r"].includes(key)) return;
+      const audio = audioRef.current;
+      const timedToken = audio && partAlignment ? timedTokenAtTime(partAlignment.tokens, audio.currentTime) : null;
+      const [blockIndex, tokenIndex] = activeTokenKey?.split(":").map(Number) ?? [];
+      const current = timedToken ?? (activeTokenKey ? { block_index: blockIndex, token_index: tokenIndex } : null);
+      const target = readerNavigationTarget(
+        visibleBlocks,
+        current,
+        key === "arrowup" || key === "arrowdown" ? "paragraph" : "sentence",
+        key === "r" ? 0 : key === "arrowleft" || key === "arrowup" ? -1 : 1,
+      );
+      if (!target) return;
+      event.preventDefault();
+      window.getSelection()?.removeAllRanges();
+      if (audio && partAudio) {
+        playFromToken(target.block_index, target.token_index);
+      } else {
+        seekToRelativeToken(target.block_index, target.token_index);
+      }
+      tokenRefs.current[timedTokenKey(target.block_index, target.token_index)]?.scrollIntoView({ block: "center" });
+    };
+    window.addEventListener("keydown", handleNavigationShortcut);
+    return () => window.removeEventListener("keydown", handleNavigationShortcut);
+  }, [activeTokenKey, chapterContextMenu, dialogImage, exitDialogOpen, lookupDialog, partAlignment, partAudio,
+    playFromToken, seekToRelativeToken, selectionContextMenu, visibleBlocks, wordContextMenu]);
 
   const previewToken = useCallback(
     (blockIndex: number, tokenIndex: number) => {

@@ -1,4 +1,4 @@
-import type { ChapterPayload, ReaderPayload, ReadingProgress, TimedToken } from "@/types";
+import type { ChapterBlock, ChapterPayload, ReaderPayload, ReadingProgress, TimedToken } from "@/types";
 import type { ChapterFindMatch, ColorMode } from "./reader-types";
 
 function initials(title: string) {
@@ -162,6 +162,37 @@ export function timedTokenAtTime(tokens: TimedToken[], time: number) {
     [...tokens].reverse().find((token) => token.start_time <= time) ??
     null
   );
+}
+
+export function readerNavigationTarget(
+  blocks: ChapterBlock[],
+  current: { block_index: number; token_index: number } | null,
+  unit: "sentence" | "paragraph",
+  direction: -1 | 0 | 1,
+) {
+  const starts: { block_index: number; token_index: number }[] = [];
+  const segmenter = new Intl.Segmenter("en", { granularity: "sentence" });
+  for (const block of blocks) {
+    if (block.kind !== "paragraph") continue;
+    const text = block.tokens.map((token) => token.text).join("");
+    const boundaries = unit === "paragraph" ? [0] : Array.from(segmenter.segment(text), (segment) => segment.index);
+    let offset = 0;
+    let boundaryIndex = 0;
+    block.tokens.forEach((token, tokenIndex) => {
+      if (token.normalized_text && boundaryIndex < boundaries.length && offset >= boundaries[boundaryIndex]) {
+        starts.push({ block_index: block.block_index, token_index: tokenIndex });
+        while (boundaryIndex < boundaries.length && boundaries[boundaryIndex] <= offset) boundaryIndex += 1;
+      }
+      offset += token.text.length;
+    });
+  }
+  if (!starts.length) return null;
+  const index = current ? findLastIndex(starts, (start) =>
+    start.block_index < current.block_index ||
+    (start.block_index === current.block_index && start.token_index <= current.token_index),
+  ) : -1;
+  if (index < 0) return starts[0];
+  return starts[clampNumber(index + direction, 0, starts.length - 1)];
 }
 
 export function caseInsensitiveTextRange(text: string, query: string) {
