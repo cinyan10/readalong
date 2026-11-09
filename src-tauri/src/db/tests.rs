@@ -1107,6 +1107,26 @@ mod tests {
         assert_eq!(books[0].progress_percent, 50.0);
     }
 
+    #[test]
+    fn rapid_playback_saves_reuse_chapters_and_keep_the_latest_position() {
+        let connection = frequency_test_connection();
+        let chapters = chapter_summaries(&connection, 1).expect("chapters");
+        // A cached save must not query or rebuild the chapter structure again.
+        connection.execute("DROP TABLE book_chapters", []).expect("remove chapter source");
+        for time in 0..100 {
+            save_progress_with_chapters(
+                &connection, &chapters, 1, 99, 99, 2, 0.2,
+                Some(time as f64), Some(120.0), Some(2), Some(3), 99.0,
+            ).expect("cached playback save");
+        }
+        let saved = connection.query_row(
+            "SELECT last_chapter_index, last_part_index, last_audio_time_seconds, last_playing_token_index FROM reading_progress WHERE book_id = 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, f64>(2)?, row.get::<_, i64>(3)?)),
+        ).expect("saved progress");
+        assert_eq!(saved, (1, 0, 99.0, 3));
+    }
+
     fn frequency_test_connection() -> Connection {
         let connection = Connection::open_in_memory().expect("connection");
         connection.execute_batch(SCHEMA).expect("schema");

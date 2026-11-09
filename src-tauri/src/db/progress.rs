@@ -1,5 +1,37 @@
+#[cfg(test)]
 pub fn save_progress(
     connection: &Connection,
+    book_id: i64,
+    chapter_index: i64,
+    part_index: i64,
+    block_index: i64,
+    scroll_ratio: f64,
+    audio_time_seconds: Option<f64>,
+    audio_duration_seconds: Option<f64>,
+    last_playing_block_index: Option<i64>,
+    last_playing_token_index: Option<i64>,
+    progress_percent: f64,
+) -> Result<()> {
+    let chapters = chapter_summaries(connection, book_id)?;
+    save_progress_with_chapters(
+        connection,
+        &chapters,
+        book_id,
+        chapter_index,
+        part_index,
+        block_index,
+        scroll_ratio,
+        audio_time_seconds,
+        audio_duration_seconds,
+        last_playing_block_index,
+        last_playing_token_index,
+        progress_percent,
+    )
+}
+
+pub fn save_progress_with_chapters(
+    connection: &Connection,
+    chapters: &[ChapterSummary],
     book_id: i64,
     chapter_index: i64,
     part_index: i64,
@@ -31,11 +63,15 @@ pub fn save_progress(
             last_playing_token_index,
             progress_percent: progress,
         },
-        &chapter_summaries(connection, book_id)?,
+        chapters,
     );
-    let progress_percent =
-        progress_percent_for_block(connection, book_id, normalized.last_block_index)?
-            .unwrap_or(normalized.progress_percent);
+    let progress_percent = progress_percent_for_block_in_chapters(
+        connection,
+        book_id,
+        normalized.last_block_index,
+        chapters,
+    )?
+    .unwrap_or(normalized.progress_percent);
     connection.execute(
         r#"
         INSERT INTO reading_progress (
@@ -268,6 +304,15 @@ fn progress_percent_for_block(
     block_index: i64,
 ) -> Result<Option<f64>> {
     let chapters = chapter_summaries(connection, book_id)?;
+    progress_percent_for_block_in_chapters(connection, book_id, block_index, &chapters)
+}
+
+fn progress_percent_for_block_in_chapters(
+    connection: &Connection,
+    book_id: i64,
+    block_index: i64,
+    chapters: &[ChapterSummary],
+) -> Result<Option<f64>> {
     let total_units = chapters
         .iter()
         .map(|chapter| chapter.progress_units)

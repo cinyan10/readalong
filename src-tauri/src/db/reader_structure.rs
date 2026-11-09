@@ -1,4 +1,4 @@
-fn chapter_summaries(connection: &Connection, book_id: i64) -> Result<Vec<ChapterSummary>> {
+pub fn chapter_summaries(connection: &Connection, book_id: i64) -> Result<Vec<ChapterSummary>> {
     let raw_chapters = raw_chapter_summaries(connection, book_id)?;
     let chapters = build_reader_chapters(
         &raw_chapters,

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { memo, useEffect, useRef, type ReactNode } from "react";
 import type { ChapterPayload, ReaderHighlight, TimedToken } from "@/types";
 import { cn } from "@/lib/utils";
 import type { ActiveSearchResult, ChapterFindRange, ColorMode } from "../reader-types";
@@ -7,7 +7,7 @@ import { wordlistTokenKey } from "@/features/wordlist/wordlist-utils";
 
 const HIGHLIGHT_BOUNDARIES = new Set([".", "!", "?", ",", ";", ":", "…", "—", "。", "！", "？", "，", "；", "："]);
 
-export function ReaderTokens({
+export const ReaderTokens = memo(function ReaderTokens({
   bookId,
   block,
   chapterIndex,
@@ -171,7 +171,7 @@ export function ReaderTokens({
       })}
     </>
   );
-}
+});
 
 function sentenceRangeForActiveToken(
   block: ChapterPayload["blocks"][number],

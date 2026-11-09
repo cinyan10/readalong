@@ -6,6 +6,7 @@ mod dictionary_images;
 mod epub;
 mod models;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
@@ -21,6 +22,7 @@ use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 pub struct AppState {
     data_dir: PathBuf,
     db: Arc<Mutex<Connection>>,
+    progress_chapters: Arc<Mutex<HashMap<i64, Vec<models::ChapterSummary>>>>,
     audio_generation: tauri::async_runtime::Mutex<()>,
     prefetch_running: Arc<AtomicBool>,
 }
@@ -51,11 +53,15 @@ pub fn run() {
             app.manage(AppState {
                 data_dir: data_dir.clone(),
                 db: Arc::new(Mutex::new(connection)),
+                progress_chapters: Arc::new(Mutex::new(HashMap::new())),
                 audio_generation: tauri::async_runtime::Mutex::new(()),
                 prefetch_running: Arc::clone(&prefetch_running),
             });
             if should_resume_prefetch {
-                commands::start_definition_prefetch_worker(data_dir.join("readalong.sqlite3"), prefetch_running);
+                commands::start_definition_prefetch_worker(
+                    data_dir.join("readalong.sqlite3"),
+                    prefetch_running,
+                );
             }
             app.manage(ExitState {
                 approved: AtomicBool::new(false),

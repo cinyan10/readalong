@@ -129,6 +129,12 @@ import {
   wordlistExactKey,
   wordlistTokenKey,
 } from "@/features/wordlist/wordlist-utils";
+import { createPlaybackController } from "./playback";
+import { BufferAudio } from "./buffer-audio";
+
+const EMPTY_FIND_RANGES: ChapterFindRange[] = [];
+const EMPTY_HIGHLIGHTS: ReaderHighlight[] = [];
+
 type ExitBookmarkLocation = {
   chapterIndex: number;
   partIndex: number;
@@ -189,8 +195,11 @@ export function ReaderView({
   const [exitDialogOpen, setExitDialogOpen] = useState(false);
   const [exitBookmarkLocation, setExitBookmarkLocation] = useState<ExitBookmarkLocation | null>(null);
   const [savingExitBookmark, setSavingExitBookmark] = useState(false);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const wordPreviewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioRef = useRef<BufferAudio | null>(null);
+  if (!audioRef.current) audioRef.current = new BufferAudio();
+  const playbackRef = useRef(createPlaybackController((error) => toast.error(errorMessage(error, "Failed to play audio."))));
+  const wordPreviewAudioRef = useRef<BufferAudio | null>(null);
+  if (!wordPreviewAudioRef.current) wordPreviewAudioRef.current = new BufferAudio();
   const dictionaryAudioRef = useRef<HTMLAudioElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const chapterFindInputRef = useRef<HTMLInputElement | null>(null);
@@ -208,6 +217,13 @@ export function ReaderView({
   const alignmentLookupPendingRef = useRef(false);
   const pendingPartBlockRef = useRef<number | null>(null);
   const tokenRefs = useRef<Record<string, HTMLElement | null>>({});
+  const registerTokenRef = useCallback((key: string, node: HTMLElement | null) => {
+    if (node) {
+      tokenRefs.current[key] = node;
+    } else {
+      delete tokenRefs.current[key];
+    }
+  }, []);
   const activeTimedTokenRef = useRef<TimedToken | null>(null);
   const wordPreviewEndTimeRef = useRef<number | null>(null);
   const lastAutoScrollTokenRef = useRef<string | null>(null);
@@ -483,7 +499,7 @@ export function ReaderView({
             }
           }
 
-          const highlightRanges = highlightsByBlock.get(block.block_index) ?? [];
+          const highlightRanges = highlightsByBlock.get(block.block_index) ?? EMPTY_HIGHLIGHTS;
           if (highlightRanges.some((highlight) => tokenIndex === highlight.start_token_index)) {
             const highlight = highlightRanges.find((entry) => tokenIndex === entry.start_token_index);
             if (highlight && node) {
@@ -708,7 +724,6 @@ export function ReaderView({
   );
 
   useEffect(() => {
-    tokenRefs.current = {};
     lastAutoScrollTokenRef.current = null;
     lastSelectionSeekKeyRef.current = "";
     activeTimedTokenRef.current = null;
@@ -799,7 +814,7 @@ export function ReaderView({
 
   useEffect(() => {
     const audio = audioRef.current;
-    audio?.pause();
+    if (audio) playbackRef.current.pause(audio);
     audio?.removeAttribute("src");
     audio?.load();
     setPartAudio(null);
@@ -840,14 +855,14 @@ export function ReaderView({
       return;
     }
     if (!partAudio) {
-      audio.pause();
+      playbackRef.current.pause(audio);
       audio.removeAttribute("src");
       audio.load();
       setAudioState({ currentTime: 0, duration: 0, playing: false });
       return;
     }
 
-    audio.pause();
+    playbackRef.current.pause(audio);
     audio.src = convertFileSrc(partAudio.audio_path);
     audio.load();
     setAudioState({ currentTime: 0, duration: 0, playing: false });
@@ -1010,7 +1025,7 @@ export function ReaderView({
           0;
         const resumeTime = clampNumber(progress.last_audio_time_seconds ?? 0, 0, duration);
         pendingAudioResumeTimeRef.current = resumeTime;
-        audio.pause();
+        playbackRef.current.pause(audio);
         audio.currentTime = resumeTime;
         setAudioState({
           currentTime: resumeTime,
@@ -1022,7 +1037,7 @@ export function ReaderView({
             return;
           }
           if (Math.abs(audio.currentTime - resumeTime) > 0.25) {
-            audio.pause();
+            playbackRef.current.pause(audio);
             audio.currentTime = resumeTime;
             setAudioState({
               currentTime: resumeTime,
@@ -1106,12 +1121,18 @@ export function ReaderView({
     audio.addEventListener("play", syncAudioState);
     audio.addEventListener("pause", syncAudioState);
     audio.addEventListener("ended", syncAudioState);
+    const reportAudioError = (event: Event) => toast.error(errorMessage((event as CustomEvent).detail, "Failed to load audio."));
+    audio.addEventListener("error", reportAudioError);
     return () => {
+      playbackRef.current.pause(audio);
       audio.removeEventListener("loadedmetadata", syncAudioState);
       audio.removeEventListener("timeupdate", syncAudioState);
       audio.removeEventListener("play", syncAudioState);
       audio.removeEventListener("pause", syncAudioState);
       audio.removeEventListener("ended", syncAudioState);
+      audio.removeEventListener("error", reportAudioError);
+      audio.dispose();
+      wordPreviewAudioRef.current?.dispose();
     };
   }, []);
 
@@ -1136,7 +1157,7 @@ export function ReaderView({
       audioSaveTimerRef.current = window.setTimeout(() => {
         audioSaveTimerRef.current = null;
         savePlaybackPosition(true);
-      }, 150);
+      }, 350);
     };
     const saveThrottledPlaybackPosition = () => {
       const now = Date.now();
@@ -1745,12 +1766,8 @@ export function ReaderView({
     if (!audio || !partAudio) {
       return;
     }
-    if (audio.paused) {
-      stopWordPreview();
-      void audio.play().catch((error) => toast.error(errorMessage(error, "Failed to play audio.")));
-    } else {
-      audio.pause();
-    }
+    stopWordPreview();
+    playbackRef.current.toggle(audio);
   }, [partAudio, stopWordPreview]);
 
   useEffect(() => {
@@ -1780,13 +1797,7 @@ export function ReaderView({
       setActiveTokenKey(null);
       return;
     }
-    const activeTokenIndex = partAlignment.tokens.findIndex(
-      (token) => audioState.currentTime >= token.start_time && audioState.currentTime < token.end_time,
-    );
-    const activeToken =
-      activeTokenIndex >= 0
-        ? partAlignment.tokens[activeTokenIndex]
-        : [...partAlignment.tokens].reverse().find((token) => token.start_time <= audioState.currentTime);
+    const activeToken = timedTokenAtTime(partAlignment.tokens, audioState.currentTime);
     activeTimedTokenRef.current = activeToken ?? null;
     const key = activeToken ? timedTokenKey(activeToken.block_index, activeToken.token_index) : null;
     setActiveTokenKey((current) => (current === key ? current : key));
@@ -2257,7 +2268,7 @@ export function ReaderView({
         return;
       }
       stopWordPreview();
-      audio.pause();
+      playbackRef.current.pause(audio);
       audio.currentTime = Math.max(0, token.start_time);
       setAudioState((current) => ({ ...current, currentTime: audio.currentTime }));
       setActiveTokenKey(key);
@@ -2267,7 +2278,7 @@ export function ReaderView({
         return;
       }
       preview.pause();
-      preview.src = audio.src || convertFileSrc(partAudio.audio_path);
+      preview.copyFrom(audio);
       wordPreviewEndTimeRef.current = Math.max(token.end_time, token.start_time + 0.15);
       preview.currentTime = token.start_time;
       void preview.play().catch((error) => toast.error(errorMessage(error, "Failed to play word preview.")));
@@ -2356,7 +2367,7 @@ export function ReaderView({
       } else {
         seekToRelativeToken(blockIndex, tokenIndex);
       }
-      void audio.play().catch((error) => toast.error(errorMessage(error, "Failed to play audio.")));
+      playbackRef.current.play(audio);
     },
     [partAudio, seekToRelativeToken, stopWordPreview, timedTokensByKey],
   );
@@ -2409,7 +2420,7 @@ export function ReaderView({
       }
       const audio = audioRef.current;
       if (audio) {
-        audio.pause();
+        playbackRef.current.pause(audio);
       }
       seekToRelativeToken(blockIndex, tokenIndex);
     },
@@ -2874,21 +2885,19 @@ export function ReaderView({
                           block={block}
                           chapterIndex={chapterIndex}
                           colorMode={colorMode}
-                          activeTokenKey={activeTokenKey}
+                          activeTokenKey={activeTokenKey?.startsWith(`${block.block_index}:`) ? activeTokenKey : null}
                           bookmarkedTokenKey={bookmarkedTokenKey}
                           activeSearchResult={activeSearchResult}
-                          chapterFindRanges={chapterFindRangesByBlock.get(block.block_index) ?? []}
+                          chapterFindRanges={chapterFindRangesByBlock.get(block.block_index) ?? EMPTY_FIND_RANGES}
                           wordlistRoots={wordlistRoots}
                           wordlistExactKeys={wordlistExactKeys}
-                          highlights={highlightsByBlock.get(block.block_index) ?? []}
+                          highlights={highlightsByBlock.get(block.block_index) ?? EMPTY_HIGHLIGHTS}
                           timedTokensByKey={timedTokensByKey}
                           onPlayToken={playFromToken}
                           onPreviewToken={previewToken}
                           onOpenWordContextMenu={openWordContextMenu}
                           onTokenAuxAction={handleTokenAuxAction}
-                          onTokenRef={(tokenKey, node) => {
-                            tokenRefs.current[tokenKey] = node;
-                          }}
+                          onTokenRef={registerTokenRef}
                         />
                       </p>
                     ) : (
@@ -2910,8 +2919,6 @@ export function ReaderView({
           activeKey={activeTokenKey}
           onSelect={jumpToMarkedWord}
         />
-        <audio ref={audioRef} preload="metadata" className="hidden" />
-        <audio ref={wordPreviewAudioRef} preload="metadata" className="hidden" />
         <audio ref={dictionaryAudioRef} preload="metadata" className="hidden" />
         {wordContextMenu ? (
           <WordContextMenu

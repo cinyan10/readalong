@@ -217,6 +217,7 @@ pub fn run_cli(args: Vec<String>) -> Result<(), String> {
     let state = AppState {
         data_dir: data_dir.clone(),
         db: Arc::new(std::sync::Mutex::new(connection)),
+        progress_chapters: Arc::new(std::sync::Mutex::new(HashMap::new())),
         audio_generation: tauri::async_runtime::Mutex::new(()),
         prefetch_running: Arc::new(AtomicBool::new(false)),
     };
