@@ -2,6 +2,7 @@ mod cefr;
 mod commands;
 mod db;
 mod dictionary;
+mod dictionary_images;
 mod epub;
 mod models;
 
@@ -154,6 +155,8 @@ pub fn run() {
             commands::search_book,
             commands::lookup_word,
             commands::lookup_word_at,
+            commands::search_dictionary_images,
+            commands::open_dictionary_image_source,
             commands::list_wordlist_entries,
             commands::list_book_wordlist_entries,
             commands::add_wordlist_entry,

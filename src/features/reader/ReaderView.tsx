@@ -2049,14 +2049,17 @@ export function ReaderView({
     }
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (dialogImage) return;
+        lookupRequestRef.current += 1;
         setLookupDialog(null);
       }
     };
     const closeOnOutsidePointer = (event: MouseEvent) => {
       const target = event.target;
-      if (target instanceof Element && target.closest(".lookup-dialog")) {
+      if (target instanceof Element && target.closest(".lookup-dialog, .image-dialog-backdrop")) {
         return;
       }
+      lookupRequestRef.current += 1;
       setLookupDialog(null);
     };
     window.addEventListener("keydown", closeOnEscape);
@@ -2065,7 +2068,7 @@ export function ReaderView({
       window.removeEventListener("keydown", closeOnEscape);
       document.removeEventListener("mousedown", closeOnOutsidePointer);
     };
-  }, [lookupDialog]);
+  }, [lookupDialog, dialogImage]);
 
   const openWordContextMenu = useCallback(
     (
@@ -2137,23 +2140,6 @@ export function ReaderView({
         isWordlistEntryAtToken(entry, bookId, menu.chapterIndex, menu.blockIndex, menu.tokenIndex),
     );
     setWordContextMenu(null);
-    if (cachedEntry) {
-      setLookupDialog({
-        word: menu.word,
-        context: `${menu.word}\n\n${menu.context}`,
-        wordlistContext: wordlistEntry?.context || null,
-        cefrLevel: menu.cefrLevel,
-        rootWord: menu.rootWord,
-        blockIndex: menu.blockIndex,
-        tokenIndex: menu.tokenIndex,
-        x: menu.lookupX,
-        y: menu.lookupY,
-        loading: false,
-        error: null,
-        result: dictionaryLookupFromWordlistEntry(cachedEntry, menu.word),
-      });
-      return;
-    }
     setLookupDialog({
       word: menu.word,
       context: `${menu.word}\n\n${menu.context}`,
@@ -2164,49 +2150,32 @@ export function ReaderView({
       tokenIndex: menu.tokenIndex,
       x: menu.lookupX,
       y: menu.lookupY,
-      loading: true,
+      loading: !cachedEntry,
+      enriching: !cachedEntry,
       error: null,
-      result: null,
+      result: cachedEntry ? dictionaryLookupFromWordlistEntry(cachedEntry, menu.word) : null,
     });
     dictionaryAudioRef.current?.pause();
-    void lookupWordAt(bookId, menu.blockIndex, menu.tokenIndex)
+    void lookupWordAt(bookId, menu.blockIndex, menu.tokenIndex, false, cachedEntry ? undefined : (result) => {
+      if (lookupRequestRef.current !== requestId) return;
+      setLookupDialog((dialog) => dialog ? { ...dialog, loading: false, enriching: true, result } : dialog);
+    })
       .then((result) => {
         if (lookupRequestRef.current !== requestId) {
           return;
         }
-        setLookupDialog({
-          word: menu.word,
-          context: `${menu.word}\n\n${menu.context}`,
-          wordlistContext: wordlistEntry?.context || null,
-          cefrLevel: menu.cefrLevel,
-          rootWord: menu.rootWord,
-          blockIndex: menu.blockIndex,
-          tokenIndex: menu.tokenIndex,
-          x: menu.lookupX,
-          y: menu.lookupY,
-          loading: false,
-          error: null,
-          result,
-        });
+        setLookupDialog((dialog) => dialog ? { ...dialog, loading: false, enriching: false, error: null, result } : dialog);
       })
       .catch((error) => {
         if (lookupRequestRef.current !== requestId) {
           return;
         }
-        setLookupDialog({
-          word: menu.word,
-          context: `${menu.word}\n\n${menu.context}`,
-          wordlistContext: wordlistEntry?.context || null,
-          cefrLevel: menu.cefrLevel,
-          rootWord: menu.rootWord,
-          blockIndex: menu.blockIndex,
-          tokenIndex: menu.tokenIndex,
-          x: menu.lookupX,
-          y: menu.lookupY,
+        setLookupDialog((dialog) => dialog ? {
+          ...dialog,
           loading: false,
-          error: errorMessage(error, "Lookup failed."),
-          result: null,
-        });
+          enriching: false,
+          error: cachedEntry ? null : errorMessage(error, "Lookup failed."),
+        } : dialog);
       });
   }, [bookId, wordContextMenu, wordlistEntries]);
 
@@ -2217,25 +2186,28 @@ export function ReaderView({
     const requestId = lookupRequestRef.current + 1;
     lookupRequestRef.current = requestId;
     const current = lookupDialog;
-    setLookupDialog((dialog) => (dialog ? { ...dialog, loading: true, error: null, result: null } : dialog));
+    setLookupDialog((dialog) => (dialog ? { ...dialog, loading: !dialog.result, enriching: true, error: null } : dialog));
     dictionaryAudioRef.current?.pause();
-    void lookupWordAt(bookId, current.blockIndex, current.tokenIndex, true)
+    void lookupWordAt(bookId, current.blockIndex, current.tokenIndex, true, (result) => {
+      if (lookupRequestRef.current !== requestId) return;
+      setLookupDialog((dialog) => dialog ? { ...dialog, loading: false, enriching: true, result } : dialog);
+    })
       .then((result) => {
         if (lookupRequestRef.current !== requestId) {
           return;
         }
-        setLookupDialog((dialog) => (dialog ? { ...dialog, loading: false, error: null, result } : dialog));
+        setLookupDialog((dialog) => (dialog ? { ...dialog, loading: false, enriching: false, error: null, result } : dialog));
       })
       .catch((error) => {
         if (lookupRequestRef.current !== requestId) {
           return;
         }
-        setLookupDialog((dialog) => ({
-          ...(dialog ?? current),
+        setLookupDialog((dialog) => dialog ? {
+          ...dialog,
           loading: false,
+          enriching: false,
           error: errorMessage(error, "Lookup failed."),
-          result: null,
-        }));
+        } : dialog);
       });
   }, [bookId, lookupDialog]);
 
@@ -2965,7 +2937,11 @@ export function ReaderView({
         {lookupDialog ? (
           <LookupDialog
             lookup={lookupDialog}
-            onClose={() => setLookupDialog(null)}
+            onClose={() => {
+              lookupRequestRef.current += 1;
+              setLookupDialog(null);
+            }}
+            onOpenImage={openImage}
             onRefresh={refreshLookupDialog}
             onMove={(x, y) => setLookupDialog((current) => (current ? { ...current, x, y } : current))}
             onPlayPronunciation={(audioUrl) => {

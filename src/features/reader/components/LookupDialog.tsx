@@ -3,7 +3,9 @@ import { useRef, type MouseEvent as ReactMouseEvent } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { LookupDialogState } from "../reader-types";
+import { clearDictionaryImageCache } from "@/lib/api";
+import type { LookupDialogState, ReaderImage } from "../reader-types";
+import { LookupImages } from "./LookupImages";
 import { clampNumber } from "../reader-utils";
 
 export function LookupDialog({
@@ -12,12 +14,14 @@ export function LookupDialog({
   onRefresh,
   onMove,
   onPlayPronunciation,
+  onOpenImage,
 }: {
   lookup: LookupDialogState;
   onClose: () => void;
   onRefresh: () => void;
   onMove: (x: number, y: number) => void;
   onPlayPronunciation: (audioUrl: string) => void;
+  onOpenImage: (image: ReaderImage) => void;
 }) {
   const result = lookup.result;
   const choice = result?.context_definition;
@@ -77,7 +81,10 @@ export function LookupDialog({
           </div>
         </div>
         <div className="lookup-actions">
-          <Button variant="ghost" size="icon" onClick={onRefresh} disabled={lookup.loading} aria-label="Refresh lookup" title="Refresh lookup">
+          <Button variant="ghost" size="icon" onClick={() => {
+            if (result?.image_query) clearDictionaryImageCache(result.image_query);
+            onRefresh();
+          }} disabled={lookup.loading || lookup.enriching} aria-label="Refresh lookup" title="Refresh lookup">
             <RefreshCwIcon />
           </Button>
           <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close lookup" title="Close lookup">
@@ -111,7 +118,6 @@ export function LookupDialog({
           ) : null}
 
           {!choice?.definition ? <LookupSection title="Simple meaning" body={result.simple_meaning} /> : null}
-          <LookupSection title="In context" body={result.in_context_meaning} />
 
           {choice?.matched && choice.definition ? (
             <section className="lookup-section">
@@ -122,6 +128,9 @@ export function LookupDialog({
               </p>
             </section>
           ) : null}
+
+          {lookup.enriching ? <p role="status" className="text-xs text-muted-foreground">Explaining in context…</p> : null}
+          <LookupSection title="In context" body={result.in_context_meaning} />
 
           <LookupSection title="Literal meaning" body={result.original_meaning} />
 
@@ -141,6 +150,10 @@ export function LookupDialog({
               <h3>Saved sentence</h3>
               <p className="lookup-saved-context">{boldLookupWord(lookup.wordlistContext, lookup.word, displayWord)}</p>
             </section>
+          ) : null}
+
+          {result.image_query ? (
+            <LookupImages key={`${lookup.blockIndex}:${lookup.tokenIndex}:${result.image_query}`} query={result.image_query} onOpenImage={onOpenImage} />
           ) : null}
         </div>
       ) : null}

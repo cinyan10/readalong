@@ -94,6 +94,7 @@ fn spawn_wordlist_enrichment(db_path: PathBuf, window: Window, entry_id: i64) {
             entry.root_word.clone(),
             cached_oxford,
             cached_context,
+            None,
         )
         .await;
         let updated = {

@@ -131,6 +131,7 @@ export type DictionaryChoice = {
 };
 
 export type DictionaryLookup = {
+  image_query: string | null;
   word: string;
   selected_word: string;
   word_type: string;
@@ -143,6 +144,15 @@ export type DictionaryLookup = {
   simple_meaning: string;
   in_context_meaning: string;
   original_meaning: string;
+};
+
+export type DictionaryImage = {
+  thumbnail_url: string;
+  title: string;
+  source_url: string;
+  creator: string;
+  license: string;
+  license_url: string | null;
 };
 
 export type WordlistEntry = {

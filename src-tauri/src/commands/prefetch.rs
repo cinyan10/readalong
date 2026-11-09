@@ -78,6 +78,7 @@ async fn prefetch_definition(db_path: &Path, job: &db::DefinitionPrefetchJob) ->
         job.root_word.clone(),
         cached_oxford,
         None,
+        None,
     )
     .await?;
     let canonical_lemma = crate::dictionary::normalize_cache_lemma(&lookup.word, "");

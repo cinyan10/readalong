@@ -172,6 +172,8 @@ pub async fn lookup_word(
     cefr_level: String,
     root_word: String,
     refresh: bool,
+    on_definitions: Option<tauri::ipc::JavaScriptChannelId>,
+    webview: tauri::Webview,
     state: State<'_, AppState>,
 ) -> Result<crate::dictionary::DictionaryLookup, String> {
     let requested_lemma = crate::dictionary::normalize_cache_lemma(&word, &root_word);
@@ -207,6 +209,11 @@ pub async fn lookup_word(
         root_word,
         cached_oxford,
         cached_context,
+        on_definitions.map(|channel| {
+            let channel = channel.channel_on(webview);
+            Box::new(move |lookup| { let _ = channel.send(lookup); })
+                as Box<dyn Fn(crate::dictionary::DictionaryLookup) + Send + Sync>
+        }),
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -237,11 +244,25 @@ pub async fn lookup_word(
 }
 
 #[tauri::command]
+pub async fn search_dictionary_images(query: String) -> Result<Vec<crate::dictionary_images::DictionaryImage>, String> {
+    crate::dictionary_images::search(&query).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn open_dictionary_image_source(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::dictionary_images::open_source(&url).map_err(|error| error.to_string())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub async fn lookup_word_at(
     book_id: i64,
     block_index: i64,
     token_index: usize,
     refresh: bool,
+    on_definitions: Option<tauri::ipc::JavaScriptChannelId>,
+    webview: tauri::Webview,
     state: State<'_, AppState>,
 ) -> Result<crate::dictionary::DictionaryLookup, String> {
     let input = {
@@ -259,6 +280,8 @@ pub async fn lookup_word_at(
         input.cefr_level,
         input.root_word,
         refresh,
+        on_definitions,
+        webview,
         state,
     )
     .await

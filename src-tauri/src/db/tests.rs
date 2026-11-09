@@ -605,6 +605,7 @@ mod tests {
             save_wordlist_entry(&connection, 1, 1, 2, 2, "wugalpha", "wugalpha", "", "")
                 .expect("entry");
         let lookup = crate::dictionary::DictionaryLookup {
+            image_query: None,
             word: "wugalpha".to_string(),
             selected_word: "wugalpha".to_string(),
             word_type: "adjective".to_string(),

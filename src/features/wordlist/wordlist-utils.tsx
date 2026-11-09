@@ -27,6 +27,7 @@ export function dictionaryLookupFromWordlistEntry(entry: WordlistEntry, selected
   const definition = entry.definition;
   return {
     word: entry.root_word,
+    image_query: null,
     selected_word: selectedWord,
     word_type: entry.word_type,
     cefr_level: entry.cefr_level,

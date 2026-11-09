@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 import type {
   BookSearchResult,
@@ -7,6 +7,7 @@ import type {
   BookSummary,
   ChapterPayload,
   DictionaryLookup,
+  DictionaryImage,
   ImportSummary,
   PartAlignmentPayload,
   PartAudioPayload,
@@ -18,6 +19,27 @@ import type {
 
 export function listBooks() {
   return invoke<BookSummary[]>("list_books");
+}
+
+const dictionaryImageRequests = new Map<string, Promise<DictionaryImage[]>>();
+
+export function openDictionaryImageSource(url: string) {
+  return invoke<void>("open_dictionary_image_source", { url });
+}
+
+export function clearDictionaryImageCache(query: string) {
+  dictionaryImageRequests.delete(query);
+}
+
+export function searchDictionaryImages(query: string): Promise<DictionaryImage[]> {
+  const cached = dictionaryImageRequests.get(query);
+  if (cached) return cached;
+  const request = invoke<DictionaryImage[]>("search_dictionary_images", { query }).catch((error) => {
+    if (dictionaryImageRequests.get(query) === request) dictionaryImageRequests.delete(query);
+    throw error;
+  });
+  dictionaryImageRequests.set(query, request);
+  return request;
 }
 
 export function clearBookAudio(bookId: number) {
@@ -84,13 +106,18 @@ export function lookupWord(word: string, context: string, cefrLevel: string, roo
   });
 }
 
-export function lookupWordAt(bookId: number, blockIndex: number, tokenIndex: number, refresh = false) {
+export function lookupWordAt(bookId: number, blockIndex: number, tokenIndex: number, refresh = false, onDefinitions?: (result: DictionaryLookup) => void) {
+  let settled = false;
+  const channel = onDefinitions ? new Channel<DictionaryLookup>((result) => {
+    if (!settled) onDefinitions(result);
+  }) : undefined;
   return invoke<DictionaryLookup>("lookup_word_at", {
     bookId,
     blockIndex,
     tokenIndex,
     refresh,
-  });
+    onDefinitions: channel,
+  }).finally(() => { settled = true; });
 }
 
 export function listWordlistEntries() {

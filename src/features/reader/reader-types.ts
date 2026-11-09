@@ -123,6 +123,7 @@ export type LookupDialogState = {
   x: number;
   y: number;
   loading: boolean;
+  enriching: boolean;
   error: string | null;
   result: import("@/types").DictionaryLookup | null;
 };
