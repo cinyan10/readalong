@@ -12,6 +12,7 @@ import { ReaderView } from "@/features/reader/ReaderView";
 import { WordlistView } from "@/features/wordlist/WordlistView";
 import { SettingsView } from "@/features/settings/SettingsView";
 import { useSettings } from "@/lib/settings";
+import { AUDIO_SCHEDULE_STORAGE_KEY, parseAudioSchedules, type AudioSchedule } from "@/lib/audio-schedule";
 
 type ViewState =
   | { kind: "library" }
@@ -38,8 +39,10 @@ function App() {
   const [loadingBooks, setLoadingBooks] = useState(true);
   const [importing, setImporting] = useState(false);
   const [audioQueueStatus, setAudioQueueStatus] = useState<BookAudioQueueStatus | null>(null);
+  const [audioSchedules, setAudioSchedules] = useState(() => parseAudioSchedules(window.localStorage.getItem(AUDIO_SCHEDULE_STORAGE_KEY)));
+  const audioSchedulesRef = useRef(audioSchedules);
   const leaveRequestHandlerRef = useRef<LeaveRequestHandler | null>(null);
-  const queuedAudioBooksRef = useRef<BookSummary[]>([]);
+  const queuedAudioBooksRef = useRef<{ book: BookSummary; speed: number }[]>([]);
   const queuedAudioBookIdsRef = useRef(new Set<number>());
   const activeAudioBookIdRef = useRef<number | null>(null);
   const audioQueueRunningRef = useRef(false);
@@ -125,10 +128,11 @@ function App() {
     audioQueueRunningRef.current = true;
     try {
       while (queuedAudioBooksRef.current.length) {
-        const book = queuedAudioBooksRef.current.shift();
-        if (!book) {
+        const item = queuedAudioBooksRef.current.shift();
+        if (!item) {
           continue;
         }
+        const { book, speed } = item;
         activeAudioBookIdRef.current = book.id;
         let parts: BookAudioPart[];
         let ttsRevision: string;
@@ -174,7 +178,7 @@ function App() {
               : current,
           );
           try {
-            await generatePartAudio(book.id, part.chapter_index, part.part_index, false, audioGenerationSpeed, ttsRevision);
+            await generatePartAudio(book.id, part.chapter_index, part.part_index, false, speed, ttsRevision);
             completedParts += 1;
             setAudioQueueStatus((current) =>
               current ? { ...current, completedParts, currentPartPercent: 0 } : current,
@@ -194,6 +198,8 @@ function App() {
           break;
         }
       }
+    } catch (error) {
+      toast.error(errorMessage(error, "The audio queue could not continue."));
     } finally {
       activeAudioBookIdRef.current = null;
       audioQueueRunningRef.current = false;
@@ -207,17 +213,18 @@ function App() {
         void runAudioQueue();
       }
     }
-  }, [audioGenerationSpeed]);
+  }, []);
 
   const enqueueBookAudio = useCallback(
-    (book: BookSummary) => {
+    (book: BookSummary, speed = audioGenerationSpeed) => {
       if (clearingAudioRef.current) return false;
+      if (cancelAudioQueueRef.current) return false;
       if (queuedAudioBookIdsRef.current.has(book.id)) {
         toast.info(`${book.title} is already queued for audio.`);
-        return;
+        return false;
       }
       queuedAudioBookIdsRef.current.add(book.id);
-      queuedAudioBooksRef.current.push(book);
+      queuedAudioBooksRef.current.push({ book, speed });
       setAudioQueueStatus((current) =>
         current
           ? { ...current, queuedBookCount: queuedAudioBooksRef.current.length }
@@ -232,9 +239,57 @@ function App() {
             },
       );
       void runAudioQueue();
+      return true;
     },
-    [runAudioQueue],
+    [audioGenerationSpeed, runAudioQueue],
   );
+
+  const updateAudioSchedules = useCallback((next: AudioSchedule[]) => {
+    try {
+      window.localStorage.setItem(AUDIO_SCHEDULE_STORAGE_KEY, JSON.stringify(next));
+      audioSchedulesRef.current = next;
+      setAudioSchedules(next);
+      return true;
+    } catch {
+      toast.error("Unable to save the audio schedule on this device.");
+      return false;
+    }
+  }, []);
+
+  const scheduleBookAudio = useCallback((book: BookSummary, startsAt: string) => {
+    const time = new Date(startsAt);
+    if (!Number.isFinite(time.getTime()) || time.getTime() <= Date.now()) {
+      toast.error("Choose a start time in the future.");
+      return false;
+    }
+    const next = [...audioSchedulesRef.current.filter((schedule) => schedule.bookId !== book.id), {
+      bookId: book.id, bookTitle: book.title, startsAt: time.toISOString(), speed: audioGenerationSpeed,
+    }].sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt));
+    if (!updateAudioSchedules(next)) return false;
+    toast.success(`Audio scheduled for ${time.toLocaleString()}.`);
+    return true;
+  }, [audioGenerationSpeed, updateAudioSchedules]);
+
+  useEffect(() => {
+    if (loadingBooks) return;
+    const startDueSchedules = () => {
+      for (const schedule of audioSchedulesRef.current) {
+        if (Date.parse(schedule.startsAt) > Date.now() || queuedAudioBookIdsRef.current.has(schedule.bookId)) continue;
+        const book = books.find((item) => item.id === schedule.bookId);
+        if (!book) continue;
+        if (enqueueBookAudio(book, schedule.speed)) {
+          updateAudioSchedules(audioSchedulesRef.current.filter((item) => item.bookId !== schedule.bookId));
+        }
+      }
+    };
+    startDueSchedules();
+    const timer = window.setInterval(startDueSchedules, 10_000);
+    window.addEventListener("focus", startDueSchedules);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", startDueSchedules);
+    };
+  }, [audioSchedules, books, enqueueBookAudio, loadingBooks, updateAudioSchedules]);
 
   const cancelAudioQueue = useCallback(() => {
     if (!audioQueueRunningRef.current) {
@@ -254,6 +309,9 @@ function App() {
   const handleClearBookAudio = async (book: BookSummary) => {
     if (clearingAudioRef.current || audioQueueRunningRef.current || queuedAudioBookIdsRef.current.size) {
       throw new Error("Wait for the audio queue to finish before clearing audio.");
+    }
+    if (audioSchedulesRef.current.some((schedule) => schedule.bookId === book.id)) {
+      throw new Error("Cancel this book's audio schedule before clearing its audio.");
     }
     clearingAudioRef.current = true;
     try {
@@ -349,6 +407,9 @@ function App() {
         onQueueAudio={enqueueBookAudio}
         onClearAudio={handleClearBookAudio}
         onCancelAudioQueue={cancelAudioQueue}
+        audioSchedules={audioSchedules}
+        onScheduleAudio={scheduleBookAudio}
+        onCancelAudioSchedule={(bookId) => updateAudioSchedules(audioSchedulesRef.current.filter((schedule) => schedule.bookId !== bookId))}
         onOpenBook={(book) =>
           setView({
             kind: "reader",

@@ -1,5 +1,5 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { AudioLinesIcon, BookMarkedIcon, BookOpenTextIcon, ImportIcon, LibraryIcon, SettingsIcon, Trash2Icon, XIcon } from "lucide-react";
+import { AudioLinesIcon, BookMarkedIcon, BookOpenTextIcon, ClockIcon, ImportIcon, LibraryIcon, SettingsIcon, Trash2Icon, XIcon } from "lucide-react";
 import { useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { toast } from "sonner";
 
@@ -9,8 +9,9 @@ import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ThemeModeControl } from "@/components/ThemeModeControl";
-
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { nextOvernightStart, type AudioSchedule } from "@/lib/audio-schedule";
+import { useSettings } from "@/lib/settings";
 import { errorMessage } from "@/lib/errors";
 
 export function LibraryView({
@@ -25,6 +26,9 @@ export function LibraryView({
   onQueueAudio,
   onClearAudio,
   onCancelAudioQueue,
+  audioSchedules,
+  onScheduleAudio,
+  onCancelAudioSchedule,
 }: {
   books: BookSummary[];
   loading: boolean;
@@ -37,10 +41,16 @@ export function LibraryView({
   onQueueAudio: (book: BookSummary) => void;
   onClearAudio: (book: BookSummary) => Promise<void>;
   onCancelAudioQueue: () => void;
+  audioSchedules: AudioSchedule[];
+  onScheduleAudio: (book: BookSummary, startsAt: string) => boolean;
+  onCancelAudioSchedule: (bookId: number) => void;
 }) {
+  const [contextMenu, setContextMenu] = useState<{ book: BookSummary; x: number; y: number } | null>(null);
+  const [scheduleBook, setScheduleBook] = useState<BookSummary | null>(null);
   const [clearAudioBook, setClearAudioBook] = useState<BookSummary | null>(null);
   const [clearingAudio, setClearingAudio] = useState(false);
-  const [contextMenu, setContextMenu] = useState<{ book: BookSummary; x: number; y: number } | null>(null);
+  const [startsAt, setStartsAt] = useState(nextOvernightStart);
+  const { audioGenerationSpeed } = useSettings();
 
   useEffect(() => {
     const dismiss = () => setContextMenu(null);
@@ -65,7 +75,7 @@ export function LibraryView({
   const openContextMenu = (event: ReactMouseEvent, book: BookSummary) => {
     event.preventDefault();
     const width = 220;
-    const height = 92;
+    const height = 132;
     setContextMenu({
       book,
       x: Math.min(event.clientX, window.innerWidth - width - 12),
@@ -73,8 +83,11 @@ export function LibraryView({
     });
   };
 
-  const clearAudioDisabledReason = () => {
+  const clearAudioDisabledReason = (book: BookSummary) => {
     if (audioQueueStatus) return "Wait for the audio queue to finish.";
+    if (audioSchedules.some((schedule) => schedule.bookId === book.id)) {
+      return "Cancel this book's audio schedule first.";
+    }
     return undefined;
   };
 
@@ -123,6 +136,26 @@ export function LibraryView({
       </header>
 
       <section className="mx-auto flex w-full max-w-7xl flex-col gap-8 px-6 py-8">
+        {audioSchedules.length ? (
+          <div className="flex flex-col gap-3 rounded-lg border p-4" aria-label="Scheduled audio generation">
+            <div>
+              <h2 className="text-sm font-semibold">Scheduled audio</h2>
+              <p className="mt-1 text-xs text-muted-foreground">Keep Readalong open and your computer awake. Missed start times run when you reopen the app.</p>
+            </div>
+            {audioSchedules.map((schedule) => (
+              <div key={schedule.bookId} className="flex items-center gap-3">
+                <ClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium">{schedule.bookTitle}</p>
+                  <p className="text-xs text-muted-foreground">{new Date(schedule.startsAt).toLocaleString()} · {schedule.speed}×</p>
+                </div>
+                <Button variant="ghost" size="icon" aria-label={`Cancel scheduled audio for ${schedule.bookTitle}`} onClick={() => onCancelAudioSchedule(schedule.bookId)}>
+                  <XIcon />
+                </Button>
+              </div>
+            ))}
+          </div>
+        ) : null}
         {audioQueueStatus ? (
           <div className="audio-queue-status" aria-live="polite">
             <AudioLinesIcon aria-hidden="true" />
@@ -197,9 +230,20 @@ export function LibraryView({
           </button>
           <button
             type="button"
+            onClick={() => {
+              setStartsAt(nextOvernightStart());
+              setScheduleBook(contextMenu.book);
+              setContextMenu(null);
+            }}
+          >
+            <ClockIcon aria-hidden="true" />
+            Schedule audio…
+          </button>
+          <button
+            type="button"
             data-variant="destructive"
-            disabled={Boolean(clearAudioDisabledReason())}
-            title={clearAudioDisabledReason()}
+            disabled={Boolean(clearAudioDisabledReason(contextMenu.book))}
+            title={clearAudioDisabledReason(contextMenu.book)}
             onClick={() => {
               setClearAudioBook(contextMenu.book);
               setContextMenu(null);
@@ -225,12 +269,36 @@ export function LibraryView({
             <AlertDialogCancel disabled={clearingAudio}>Cancel</AlertDialogCancel>
             <Button
               variant="destructive"
-              disabled={clearingAudio || Boolean(clearAudioBook && clearAudioDisabledReason())}
+              disabled={clearingAudio || Boolean(clearAudioBook && clearAudioDisabledReason(clearAudioBook))}
               onClick={() => void handleClearAudio()}
             >
               {clearingAudio ? "Clearing audio…" : "Clear audio"}
             </Button>
           </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+      <AlertDialog open={Boolean(scheduleBook)} onOpenChange={(open) => { if (!open) setScheduleBook(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Schedule audio generation</AlertDialogTitle>
+            <AlertDialogDescription>
+              Generate missing audio for {scheduleBook?.title} at {audioGenerationSpeed}×. Keep Readalong open and your computer awake at the selected time.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <form className="flex flex-col gap-4" onSubmit={(event) => {
+            event.preventDefault();
+            if (scheduleBook && onScheduleAudio(scheduleBook, startsAt)) setScheduleBook(null);
+          }}>
+            <label className="flex flex-col gap-2 text-sm font-medium">
+              Start time (local time)
+              <input className="h-10 rounded-md border bg-background px-3 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" type="datetime-local" required value={startsAt} onChange={(event) => setStartsAt(event.target.value)} />
+            </label>
+            <p className="text-xs leading-5 text-muted-foreground">Schedules are saved on this device. If the app is closed or your computer is asleep, generation starts when it is available again. Books run one at a time.</p>
+            <AlertDialogFooter>
+              <AlertDialogCancel type="button">Cancel</AlertDialogCancel>
+              <Button type="submit">Schedule audio</Button>
+            </AlertDialogFooter>
+          </form>
         </AlertDialogContent>
       </AlertDialog>
     </main>
