@@ -96,16 +96,6 @@ export function searchBook(bookId: number, query: string) {
   return invoke<BookSearchResult[]>("search_book", { bookId, query });
 }
 
-export function lookupWord(word: string, context: string, cefrLevel: string, rootWord: string, refresh = false) {
-  return invoke<DictionaryLookup>("lookup_word", {
-    word,
-    context,
-    cefrLevel,
-    rootWord,
-    refresh,
-  });
-}
-
 export function lookupWordAt(bookId: number, blockIndex: number, tokenIndex: number, refresh = false, onDefinitions?: (result: DictionaryLookup) => void) {
   let settled = false;
   const channel = onDefinitions ? new Channel<DictionaryLookup>((result) => {
@@ -122,10 +112,6 @@ export function lookupWordAt(bookId: number, blockIndex: number, tokenIndex: num
 
 export function listWordlistEntries() {
   return invoke<WordlistEntry[]>("list_wordlist_entries");
-}
-
-export function listBookWordlistEntries(bookId: number) {
-  return invoke<WordlistEntry[]>("list_book_wordlist_entries", { bookId });
 }
 
 export type AddWordlistEntryInput = {
