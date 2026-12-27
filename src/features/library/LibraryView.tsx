@@ -29,6 +29,7 @@ export function LibraryView({
   audioSchedules,
   onScheduleAudio,
   onCancelAudioSchedule,
+  onRetryAudioSchedule,
 }: {
   books: BookSummary[];
   loading: boolean;
@@ -44,6 +45,7 @@ export function LibraryView({
   audioSchedules: AudioSchedule[];
   onScheduleAudio: (book: BookSummary, startsAt: string) => boolean;
   onCancelAudioSchedule: (bookId: number) => void;
+  onRetryAudioSchedule: (bookId: number) => void;
 }) {
   const [contextMenu, setContextMenu] = useState<{ book: BookSummary; x: number; y: number } | null>(null);
   const [scheduleBook, setScheduleBook] = useState<BookSummary | null>(null);
@@ -148,7 +150,11 @@ export function LibraryView({
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-sm font-medium">{schedule.bookTitle}</p>
                   <p className="text-xs text-muted-foreground">{new Date(schedule.startsAt).toLocaleString()} · {schedule.speed}×</p>
+                  {schedule.lastError ? <p className="text-xs text-destructive">{schedule.lastError}</p> : null}
                 </div>
+                {schedule.lastError ? (
+                  <Button variant="outline" size="sm" onClick={() => onRetryAudioSchedule(schedule.bookId)}>Retry</Button>
+                ) : null}
                 <Button variant="ghost" size="icon" aria-label={`Cancel scheduled audio for ${schedule.bookTitle}`} onClick={() => onCancelAudioSchedule(schedule.bookId)}>
                   <XIcon />
                 </Button>
