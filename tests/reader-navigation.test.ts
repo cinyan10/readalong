@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readerNavigationTarget } from "../src/features/reader/reader-utils";
+import { chapterAudioQueueItems, readerNavigationTarget } from "../src/features/reader/reader-utils";
 import type { ChapterBlock } from "../src/types";
 
 function paragraph(blockIndex: number, words: string[]): ChapterBlock {
@@ -17,6 +17,19 @@ const blocks = [
   { ...paragraph(1, []), kind: "image" as const },
   paragraph(2, [" ", "Last", " paragraph", "."]),
 ];
+
+test("audio generation skips illustrations and empty parts without renumbering later parts", () => {
+  const chapter = { book_id: 1, title: "Chapter 1", chapter_index: 0, blocks: [...blocks, paragraph(3, [" "])] };
+  const summary = {
+    ...chapter, start_block_index: 0, end_block_index: 3, progress_start_unit: 0, progress_end_unit: 10,
+    progress_units: 10, contributes_to_progress: true,
+    parts: chapter.blocks.map(({ block_index }) => ({
+      part_index: block_index, title: `Part ${block_index + 1}`, start_block_index: block_index, end_block_index: block_index,
+    })),
+  };
+  expect(chapterAudioQueueItems(summary, chapter).map((part) => part.partIndex)).toEqual([0, 2]);
+  expect(chapterAudioQueueItems(summary, { ...chapter, blocks: [blocks[1]] })).toEqual([]);
+});
 
 test("navigates sentences, replays the current sentence, and crosses paragraphs", () => {
   const current = { block_index: 0, token_index: 3 };

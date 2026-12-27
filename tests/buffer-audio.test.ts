@@ -61,3 +61,58 @@ test("pausing during decoding does not start playback when loading finishes", as
     globalThis.fetch = originalFetch;
   }
 });
+
+test("seeking while the audio context resumes starts one source at the new offset", async () => {
+  const starts: number[] = [];
+  let stops = 0;
+  let resume!: () => void;
+  const audio = new BufferAudio({
+    currentTime: 0, state: "suspended", destination: {},
+    resume: () => new Promise<void>((resolve) => { resume = resolve; }),
+    async close() {},
+    createBufferSource: () => ({
+      start(_when: number, offset: number) { starts.push(offset); },
+      stop() { stops++; },
+      connect() {}, disconnect() {},
+    }),
+  } as unknown as AudioContext);
+  audio.setBuffer({ duration: 120 } as AudioBuffer);
+  try {
+    const playing = audio.play();
+    await Promise.resolve();
+    audio.currentTime = 47;
+    expect(starts).toEqual([]);
+    resume();
+    await playing;
+    expect(starts).toEqual([47]);
+    audio.pause();
+    expect(stops).toBe(1);
+  } finally {
+    audio.dispose();
+  }
+});
+
+test("replacing audio at the same path reloads the recording and its duration", async () => {
+  const originalFetch = globalThis.fetch;
+  const durations = [120, 90];
+  const audio = new BufferAudio({
+    async decodeAudioData() { return { duration: durations.shift() }; },
+    async close() {},
+  } as unknown as AudioContext);
+  globalThis.fetch = (async () => new Response(new Uint8Array(4))) as typeof fetch;
+  try {
+    for (const duration of [120, 90]) {
+      audio.src = "part.wav";
+      expect(audio.readyState).toBe(0);
+      expect(audio.currentTime).toBe(0);
+      const loaded = new Promise((resolve) => audio.addEventListener("loadedmetadata", resolve, { once: true }));
+      audio.load();
+      await loaded;
+      expect(audio.duration).toBe(duration);
+      audio.currentTime = 47;
+    }
+  } finally {
+    audio.dispose();
+    globalThis.fetch = originalFetch;
+  }
+});

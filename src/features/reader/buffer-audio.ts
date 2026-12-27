@@ -21,7 +21,7 @@ export class BufferAudio extends EventTarget {
 
   get src() { return this.url; }
   set src(value: string) {
-    if (value === this.url) return;
+    // Regeneration replaces the recording at the same path.
     this.loadReset();
     this.url = value;
   }
@@ -33,7 +33,7 @@ export class BufferAudio extends EventTarget {
   }
   set currentTime(value: number) {
     if (!Number.isFinite(value)) return;
-    const resume = this.playing;
+    const resume = this.source !== null;
     this.stopSource();
     this.offset = Math.max(0, Math.min(value, this.duration || Infinity));
     if (resume && this.buffer) this.startSource();
@@ -72,7 +72,7 @@ export class BufferAudio extends EventTarget {
     if (!this.src) return Promise.reject(new Error("No audio source selected."));
     const abort = this.abort = new AbortController();
     this.loading = (async () => {
-      const response = await fetch(this.src, { signal: abort.signal });
+      const response = await fetch(this.src, { signal: abort.signal, cache: "no-store" });
       if (!response.ok) throw new Error(`Unable to load audio (${response.status}).`);
       const buffer = await this.audioContext.decodeAudioData(await response.arrayBuffer());
       if (abort.signal.aborted) throw new DOMException("Source changed", "AbortError");

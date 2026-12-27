@@ -1,14 +1,5 @@
-import type { ChapterBlock, ChapterPayload, ReaderPayload, ReadingProgress, TimedToken } from "@/types";
-import type { ChapterFindMatch, ColorMode } from "./reader-types";
-
-function initials(title: string) {
-  return title
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((word) => word[0]?.toUpperCase())
-    .join("");
-}
+import type { ChapterBlock, ChapterPayload, ChapterSummary, ReaderPayload, ReadingProgress, TimedToken } from "@/types";
+import type { AudioQueueItem, ChapterFindMatch, ColorMode } from "./reader-types";
 
 export function blockDomId(blockIndex: number) {
   return `reader-block-${blockIndex}`;
@@ -22,20 +13,31 @@ export function countWords(text: string) {
   return text.match(/[\p{L}\p{N}]+(?:['’.-][\p{L}\p{N}]+)*/gu)?.length ?? 0;
 }
 
-export function chapterPartEffort(chapter: ChapterPayload, startBlockIndex: number, endBlockIndex: number) {
-  let characters = 0;
-  let paragraphCount = 0;
-  for (const block of chapter.blocks) {
-    if (block.kind !== "paragraph" || block.block_index < startBlockIndex || block.block_index > endBlockIndex) {
-      continue;
+export function chapterAudioQueueItems(summary: ChapterSummary, chapter: ChapterPayload): AudioQueueItem[] {
+  const items: AudioQueueItem[] = [];
+  for (const part of summary.parts) {
+    let effort = 0;
+    let paragraphCount = 0;
+    for (const block of chapter.blocks) {
+      if (block.kind !== "paragraph" || block.block_index < part.start_block_index || block.block_index > part.end_block_index) {
+        continue;
+      }
+      const length = block.text.trim().length;
+      if (!length) continue;
+      effort += length;
+      paragraphCount += 1;
     }
-    characters += block.text.trim().length;
-    paragraphCount += 1;
+    if (!paragraphCount) continue;
+    items.push({
+      chapterIndex: summary.chapter_index,
+      chapterTitle: summary.title,
+      partIndex: part.part_index,
+      partTitle: part.title,
+      paragraphCount,
+      effort,
+    });
   }
-  return {
-    characters: Math.max(1, characters),
-    paragraphCount,
-  };
+  return items;
 }
 
 export function formatClock(seconds: number) {

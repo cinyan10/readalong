@@ -10,7 +10,7 @@ import {
   MenuIcon,
   SearchIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { toast } from "sonner";
 
 import {
@@ -32,7 +32,6 @@ import {
   searchBook,
   syncPartAlignment,
   toggleHighlight,
-  type SaveProgressInput,
   type ToggleHighlightInput,
 } from "@/lib/api";
 import { errorMessage } from "@/lib/errors";
@@ -64,7 +63,6 @@ import { Button } from "@/components/ui/button";
 import { ThemeModeControl } from "@/components/ThemeModeControl";
 import { TextSizeControl } from "@/components/TextSizeControl";
 import { ReaderWidthControl } from "@/components/ReaderWidthControl";
-import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -85,6 +83,7 @@ import { WordContextMenu } from "./components/WordContextMenu";
 import type {
   ActiveSearchResult,
   AudioGenerationProgress,
+  AudioQueueItem,
   AudioQueueMode,
   AudioQueueState,
   ChapterContextMenuState,
@@ -101,7 +100,7 @@ import type {
 } from "./reader-types";
 import {
   blockDomId,
-  chapterPartEffort,
+  chapterAudioQueueItems,
   clampNumber,
   closestChapterFindMatchIndex,
   colorModeStorageKey,
@@ -110,7 +109,6 @@ import {
   findChapterMatches,
   findSavedPlayingToken,
   formatChapterTitle,
-  formatDuration,
   isEditableTarget,
   readingProgressPercent,
   readerNavigationTarget,
@@ -131,6 +129,7 @@ import {
 } from "@/features/wordlist/wordlist-utils";
 import { createPlaybackController } from "./playback";
 import { BufferAudio } from "./buffer-audio";
+import { createProgressWriter } from "./progress-writer";
 
 const EMPTY_FIND_RANGES: ChapterFindRange[] = [];
 const EMPTY_HIGHLIGHTS: ReaderHighlight[] = [];
@@ -205,10 +204,10 @@ export function ReaderView({
   const chapterFindInputRef = useRef<HTMLInputElement | null>(null);
   const visibleBlockRef = useRef<number | null>(null);
   const prefetchedReadBlocksRef = useRef<Set<number>>(new Set());
-  const saveTimerRef = useRef<number | null>(null);
-  const saveQueuedPayloadRef = useRef<SaveProgressInput | null>(null);
-  const saveFlushScheduledRef = useRef(false);
-  const saveInFlightRef = useRef(false);
+  const [progressWriter] = useState(() => createProgressWriter(saveProgress, (error) => {
+    toast.error(errorMessage(error, "Failed to save progress."));
+  }));
+  const leavingRef = useRef(false);
   const audioSaveTimerRef = useRef<number | null>(null);
   const lastAudioSaveAtRef = useRef(0);
   const pendingRestoreRef = useRef<PendingRestore | null>(null);
@@ -235,7 +234,7 @@ export function ReaderView({
   const searchRequestRef = useRef(0);
   const lookupRequestRef = useRef(0);
   const audioQueueRunRef = useRef(0);
-  const selectedPartRef = useRef({ chapterIndex, partIndex });
+  const selectedPartRef = useRef({ bookId, chapterIndex, partIndex });
 
   useEffect(() => {
     let cancelled = false;
@@ -424,12 +423,17 @@ export function ReaderView({
     [visibleBlocks],
   );
   const partParagraphCount = useMemo(
-    () => visibleBlocks.filter((block) => block.kind === "paragraph").length,
+    () => visibleBlocks.filter((block) => block.kind === "paragraph" && block.text.trim()).length,
     [visibleBlocks],
   );
-  useEffect(() => {
-    selectedPartRef.current = { chapterIndex, partIndex };
-  }, [chapterIndex, partIndex]);
+  useLayoutEffect(() => {
+    selectedPartRef.current = { bookId, chapterIndex, partIndex };
+  }, [bookId, chapterIndex, partIndex]);
+  const isSelectedPart = useCallback((payload: PartAudioPayload | PartAlignmentPayload) => {
+    const selected = selectedPartRef.current;
+    return payload.book_id === selected.bookId &&
+      payload.chapter_index === selected.chapterIndex && payload.part_index === selected.partIndex;
+  }, []);
   const timedTokensByKey = useMemo(() => {
     const tokens = new Map<string, TimedToken>();
     for (const token of partAlignment?.tokens ?? []) {
@@ -577,48 +581,6 @@ export function ReaderView({
     setActiveChapterFindIndex((current) => (current === closestIndex ? current : closestIndex));
   }, [chapter?.chapter_index, chapterFindMatches, chapterFindOpen]);
 
-  const flushQueuedProgress = useCallback(() => {
-    if (saveInFlightRef.current) {
-      return;
-    }
-    const payload = saveQueuedPayloadRef.current;
-    if (!payload) {
-      return;
-    }
-
-    saveQueuedPayloadRef.current = null;
-    saveInFlightRef.current = true;
-    void saveProgress(payload)
-      .catch((error) => {
-        toast.error(errorMessage(error, "Failed to save progress."));
-      })
-      .finally(() => {
-        saveInFlightRef.current = false;
-        if (saveQueuedPayloadRef.current && !saveFlushScheduledRef.current) {
-          saveFlushScheduledRef.current = true;
-          window.setTimeout(() => {
-            saveFlushScheduledRef.current = false;
-            flushQueuedProgress();
-          }, 0);
-        }
-      });
-  }, []);
-
-  const queueProgressSave = useCallback(
-    (payload: SaveProgressInput) => {
-      saveQueuedPayloadRef.current = payload;
-      if (saveInFlightRef.current || saveFlushScheduledRef.current) {
-        return;
-      }
-      saveFlushScheduledRef.current = true;
-      window.setTimeout(() => {
-        saveFlushScheduledRef.current = false;
-        flushQueuedProgress();
-      }, 0);
-    },
-    [flushQueuedProgress],
-  );
-
   const prefetchVisibleBlock = useCallback(
     (blockIndex: number) => {
       if (prefetchedReadBlocksRef.current.has(blockIndex)) {
@@ -667,11 +629,14 @@ export function ReaderView({
 
   const saveCurrentProgress = useCallback(
     (options: SaveProgressOptions = {}) => {
-      if (!reader || !activePart || pendingRestoreRef.current || pendingAudioResumeTimeRef.current !== null) {
+      if (leavingRef.current || !reader || !activePart || pendingRestoreRef.current || pendingAudioResumeTimeRef.current !== null) {
         return;
       }
       const audio = audioRef.current;
-      const blockIndex = options.blockIndex ?? visibleBlockRef.current ?? activePart.start_block_index;
+      const visibleBlock = visibleBlockRef.current;
+      const blockIndex = options.blockIndex ??
+        (visibleBlock !== null && visibleBlock >= activePart.start_block_index && visibleBlock <= activePart.end_block_index
+          ? visibleBlock : activePart.start_block_index);
       const progressChapter = reader.chapters.find(
         (chapter) => blockIndex >= chapter.start_block_index && blockIndex <= chapter.end_block_index,
       );
@@ -684,7 +649,7 @@ export function ReaderView({
         (partAudio && audio && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null);
       const audioTime =
         options.audioTimeSeconds ??
-        (partAudio && audio && Number.isFinite(audio.currentTime) ? audio.currentTime : null);
+        (partAudio && audio?.readyState && Number.isFinite(audio.currentTime) ? audio.currentTime : null);
       const lastPlayingToken = partAlignment?.tokens.length
         ? options.lastPlayingToken === undefined
           ? activeTimedTokenRef.current
@@ -703,24 +668,9 @@ export function ReaderView({
         lastPlayingTokenIndex: lastPlayingToken?.token_index ?? null,
       };
 
-      if (options.immediate) {
-        if (saveTimerRef.current) {
-          window.clearTimeout(saveTimerRef.current);
-          saveTimerRef.current = null;
-        }
-        queueProgressSave(payload);
-        return;
-      }
-
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-      }
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null;
-        queueProgressSave(payload);
-      }, 900);
+      progressWriter.schedule(payload, options.immediate);
     },
-    [activePart, bookId, chapter, chapterIndex, partAlignment, partAudio, queueProgressSave, reader],
+    [activePart, bookId, chapter, chapterIndex, partAlignment, partAudio, progressWriter, reader],
   );
 
   useEffect(() => {
@@ -822,7 +772,8 @@ export function ReaderView({
     setAudioState({ currentTime: 0, duration: 0, playing: false });
     audioLookupPendingRef.current = false;
 
-    if (!reader || !chapter || !activePart) {
+    if (!chapter || chapter.chapter_index !== chapterIndex || !activePart) {
+      setLoadingAudio(false);
       return;
     }
 
@@ -845,7 +796,7 @@ export function ReaderView({
     return () => {
       cancelled = true;
     };
-  }, [activePart, bookId, chapter, chapterIndex, reader]);
+  }, [activePart, bookId, chapter, chapterIndex]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -866,14 +817,15 @@ export function ReaderView({
     audio.src = convertFileSrc(partAudio.audio_path);
     audio.load();
     setAudioState({ currentTime: 0, duration: 0, playing: false });
-  }, [partAudio]);
+  }, [partAudio?.audio_path, partAudio?.generated_at]);
 
   useEffect(() => {
     setPartAlignment(null);
     setActiveTokenKey(null);
     lastAutoScrollTokenRef.current = null;
     alignmentLookupPendingRef.current = false;
-    if (!partAudio?.alignment_available || !activePart) {
+    if (!partAudio?.alignment_available || !activePart || !isSelectedPart(partAudio)) {
+      setLoadingAlignment(false);
       return;
     }
 
@@ -896,7 +848,7 @@ export function ReaderView({
     return () => {
       cancelled = true;
     };
-  }, [activePart, bookId, chapterIndex, partAudio]);
+  }, [activePart, bookId, chapterIndex, isSelectedPart, partAudio]);
 
   const seekPartAudioToToken = useCallback(
     (blockIndex: number, tokenIndex: number) => {
@@ -1142,12 +1094,15 @@ export function ReaderView({
       return;
     }
 
-    const savePlaybackPosition = (immediate: boolean) => {
+    const savePlaybackPosition = () => {
+      if (!audio.readyState) return;
+      const token = partAlignment ? timedTokenAtTime(partAlignment.tokens, audio.currentTime) : null;
       saveCurrentProgress({
-        immediate,
+        immediate: true,
+        blockIndex: token?.block_index,
         audioTimeSeconds: audio.currentTime,
         audioDurationSeconds: Number.isFinite(audio.duration) ? audio.duration : null,
-        lastPlayingToken: activeTimedTokenRef.current,
+        lastPlayingToken: token,
       });
     };
     const scheduleImmediatePlaybackPosition = () => {
@@ -1156,16 +1111,17 @@ export function ReaderView({
       }
       audioSaveTimerRef.current = window.setTimeout(() => {
         audioSaveTimerRef.current = null;
-        savePlaybackPosition(true);
+        savePlaybackPosition();
       }, 350);
     };
     const saveThrottledPlaybackPosition = () => {
+      if (audio.paused) return;
       const now = Date.now();
       if (now - lastAudioSaveAtRef.current < 2000) {
         return;
       }
       lastAudioSaveAtRef.current = now;
-      savePlaybackPosition(false);
+      savePlaybackPosition();
     };
     audio.addEventListener("timeupdate", saveThrottledPlaybackPosition);
     audio.addEventListener("pause", scheduleImmediatePlaybackPosition);
@@ -1175,12 +1131,11 @@ export function ReaderView({
         window.clearTimeout(audioSaveTimerRef.current);
         audioSaveTimerRef.current = null;
       }
-      savePlaybackPosition(true);
       audio.removeEventListener("timeupdate", saveThrottledPlaybackPosition);
       audio.removeEventListener("pause", scheduleImmediatePlaybackPosition);
       audio.removeEventListener("seeked", scheduleImmediatePlaybackPosition);
     };
-  }, [partAudio, saveCurrentProgress]);
+  }, [partAlignment, partAudio, saveCurrentProgress]);
 
   useEffect(() => {
     const audio = wordPreviewAudioRef.current;
@@ -1207,14 +1162,7 @@ export function ReaderView({
   useEffect(() => {
     const saveBeforeUnload = () => saveCurrentProgress({ immediate: true });
     window.addEventListener("beforeunload", saveBeforeUnload);
-    return () => {
-      saveBeforeUnload();
-      window.removeEventListener("beforeunload", saveBeforeUnload);
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-    };
+    return () => window.removeEventListener("beforeunload", saveBeforeUnload);
   }, [saveCurrentProgress]);
 
   const selectChapter = useCallback((nextChapterIndex: number, nextPartIndex = 0, startBlockIndex?: number) => {
@@ -1420,9 +1368,37 @@ export function ReaderView({
     return null;
   }, [activePart?.part_index, activePart?.start_block_index, chapter, partIndex, reader]);
 
+  const leaveReader = useCallback(async (leave: () => void) => {
+    if (leavingRef.current) return;
+    const audio = audioRef.current;
+    const playing = audio && !audio.paused;
+    const token = audio?.readyState && partAlignment ? timedTokenAtTime(partAlignment.tokens, audio.currentTime) : null;
+    if (audio) playbackRef.current.pause(audio);
+    if (audioSaveTimerRef.current !== null) {
+      window.clearTimeout(audioSaveTimerRef.current);
+      audioSaveTimerRef.current = null;
+    }
+    pendingAudioResumeTimeRef.current = null;
+    saveCurrentProgress({ blockIndex: playing ? token?.block_index : undefined, lastPlayingToken: token });
+    leavingRef.current = true;
+    try {
+      await progressWriter.flush();
+    } catch (error) {
+      toast.error(errorMessage(error, "Failed to save progress."), {
+        action: { label: "Leave anyway", onClick: leave },
+      });
+      return;
+    } finally {
+      leavingRef.current = false;
+    }
+    leave();
+  }, [partAlignment, progressWriter, saveCurrentProgress]);
+
   const completeExit = useCallback(() => {
-    void completeAppExit().catch((error) => toast.error(errorMessage(error, "Failed to quit the app.")));
-  }, []);
+    void leaveReader(() => {
+      void completeAppExit().catch((error) => toast.error(errorMessage(error, "Failed to quit the app.")));
+    });
+  }, [leaveReader]);
 
   const handleLeaveRequest = useCallback(() => {
     if (exitDialogOpen) {
@@ -1581,7 +1557,7 @@ export function ReaderView({
           regenerate,
           audioGenerationSpeed,
         );
-        setPartAudio(payload);
+        if (isSelectedPart(payload)) setPartAudio(payload);
         if (payload.alignment_error) {
           toast.warning(regenerate ? "Audio regenerated, word sync failed." : "Audio generated, word sync failed.", {
             description: payload.alignment_error,
@@ -1596,7 +1572,7 @@ export function ReaderView({
         setAudioProgress(null);
       }
     },
-    [activePart, audioGenerationSpeed, bookId, chapterIndex, partParagraphCount],
+    [activePart, audioGenerationSpeed, bookId, chapterIndex, isSelectedPart, partParagraphCount],
   );
 
   const startAudioQueue = useCallback(
@@ -1616,30 +1592,14 @@ export function ReaderView({
           mode === "chapter"
             ? reader.chapters.filter((item) => item.chapter_index === startChapterIndex)
             : reader.chapters.filter((item) => item.chapter_index >= startChapterIndex);
-        const chapterPayloads = await Promise.all(
-          targetChapters.map(async (summary) => ({
-            summary,
-            payload: await getChapter(bookId, summary.chapter_index),
-          })),
-        );
-        if (audioQueueRunRef.current !== runId) {
-          return;
+        const items: AudioQueueItem[] = [];
+        for (const summary of targetChapters) {
+          const chapter = await getChapter(bookId, summary.chapter_index);
+          if (audioQueueRunRef.current !== runId) return;
+          items.push(...chapterAudioQueueItems(summary, chapter));
         }
-        const items = chapterPayloads.flatMap(({ summary, payload }) =>
-          summary.parts.map((part) => {
-            const effort = chapterPartEffort(payload, part.start_block_index, part.end_block_index);
-            return {
-              chapterIndex: summary.chapter_index,
-              chapterTitle: summary.title,
-              partIndex: part.part_index,
-              partTitle: part.title,
-              paragraphCount: effort.paragraphCount,
-              effort: effort.characters,
-            };
-          }),
-        );
         const totalEffort = items.reduce((total, item) => total + item.effort, 0);
-        if (!items.length || totalEffort <= 0) {
+        if (!items.length) {
           toast.info("No readable parts found for audio generation.");
           return;
         }
@@ -1688,10 +1648,7 @@ export function ReaderView({
             audioGenerationSpeed,
             ttsRevision,
           );
-          const selectedPart = selectedPartRef.current;
-          if (payload.chapter_index === selectedPart.chapterIndex && payload.part_index === selectedPart.partIndex) {
-            setPartAudio(payload);
-          }
+          if (isSelectedPart(payload)) setPartAudio(payload);
           completedEffort += item.effort;
           setAudioQueue((current) =>
             current && audioQueueRunRef.current === runId
@@ -1717,7 +1674,7 @@ export function ReaderView({
         }
       }
     },
-    [audioGenerationSpeed, bookId, generatingAudio, reader],
+    [audioGenerationSpeed, bookId, generatingAudio, isSelectedPart, reader],
   );
 
   const stopWordPreview = useCallback(() => {
@@ -1733,6 +1690,7 @@ export function ReaderView({
       setSyncingAlignment(true);
       try {
         const payload = await syncPartAlignment(bookId, chapterIndex, activePart.part_index, regenerate);
+        if (!isSelectedPart(payload)) return;
         setPartAlignment(payload);
         setPartAudio((current) =>
           current &&
@@ -1758,7 +1716,7 @@ export function ReaderView({
         setSyncingAlignment(false);
       }
     },
-    [activePart, bookId, chapterIndex, partAudio],
+    [activePart, bookId, chapterIndex, isSelectedPart, partAudio],
   );
 
   const toggleAudioPlay = useCallback(() => {
@@ -1802,12 +1760,6 @@ export function ReaderView({
     const key = activeToken ? timedTokenKey(activeToken.block_index, activeToken.token_index) : null;
     setActiveTokenKey((current) => (current === key ? current : key));
     if (audioState.playing && activeToken) {
-      saveCurrentProgress({
-        audioTimeSeconds: audioState.currentTime,
-        audioDurationSeconds: audioState.duration,
-        blockIndex: activeToken.block_index,
-        lastPlayingToken: activeToken,
-      });
       prefetchVisibleBlock(activeToken.block_index);
     }
 
@@ -1828,7 +1780,7 @@ export function ReaderView({
       lastAutoScrollTokenRef.current = key;
       element.scrollIntoView({ block: "start", behavior: "smooth" });
     }
-  }, [audioState.currentTime, audioState.duration, audioState.playing, partAlignment, prefetchVisibleBlock, saveCurrentProgress]);
+  }, [audioState.currentTime, audioState.playing, partAlignment, prefetchVisibleBlock]);
 
   const toggleReaderHighlight = useCallback(
     (range: HighlightRangeInput) => {
@@ -2663,7 +2615,7 @@ export function ReaderView({
             <div className="flex items-center gap-2">
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon" onClick={onBack} aria-label="Back to library">
+                  <Button variant="ghost" size="icon" onClick={() => void leaveReader(onBack)} aria-label="Back to library">
                     <ChevronLeftIcon />
                   </Button>
                 </TooltipTrigger>
@@ -2834,7 +2786,7 @@ export function ReaderView({
                     ) : (
                       <Button
                         size="sm"
-                        disabled={generatingAudio || loadingAudio || !activePart}
+                        disabled={generatingAudio || loadingAudio || !activePart || !partParagraphCount}
                         onClick={() => void generateCurrentPartAudio(false)}
                         aria-label={generatingAudio ? audioGenerationStatus : undefined}
                       >
