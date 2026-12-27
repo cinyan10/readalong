@@ -23,7 +23,7 @@ export function upsertWordlistEntry(entries: WordlistEntry[], entry: WordlistEnt
 }
 
 export function dictionaryLookupFromWordlistEntry(entry: WordlistEntry, selectedWord: string): DictionaryLookup {
-  const definitionNumber = entry.definition_number ?? 1;
+  const definitionNumber = entry.definition_number;
   const definition = entry.definition;
   return {
     word: entry.root_word,
@@ -34,7 +34,7 @@ export function dictionaryLookupFromWordlistEntry(entry: WordlistEntry, selected
     phonetics: entry.definition_phonetics,
     audio_url: entry.definition_audio_url,
     source_url: entry.definition_source_url,
-    definitions: definition
+    definitions: definition && definitionNumber
       ? [
           {
             entry_id: entry.root_word,
@@ -47,12 +47,12 @@ export function dictionaryLookupFromWordlistEntry(entry: WordlistEntry, selected
         ]
       : [],
     context_definition: {
-      entry_id: definition ? entry.root_word : null,
-      definition_number: definition ? definitionNumber : null,
+      entry_id: definitionNumber ? entry.root_word : null,
+      definition_number: definitionNumber,
       definition,
       examples: entry.definition_examples,
       ai_explanation: entry.ai_explanation,
-      matched: Boolean(definition),
+      matched: Boolean(definition && definitionNumber),
     },
     simple_meaning: entry.simple_meaning || definition,
     in_context_meaning: entry.in_context_meaning,
@@ -61,7 +61,7 @@ export function dictionaryLookupFromWordlistEntry(entry: WordlistEntry, selected
 }
 
 export function hasWordlistAiEnrichment(entry: WordlistEntry) {
-  return Boolean(entry.simple_meaning.trim() || entry.in_context_meaning.trim());
+  return Boolean(entry.in_context_meaning.trim());
 }
 
 export function highlightContextWord(context: string, word: string) {

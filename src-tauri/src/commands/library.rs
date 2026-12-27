@@ -216,6 +216,7 @@ pub async fn lookup_word(
             Box::new(move |lookup| { let _ = channel.send(lookup); })
                 as Box<dyn Fn(crate::dictionary::DictionaryLookup) + Send + Sync>
         }),
+        || Ok(()),
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -232,7 +233,7 @@ pub async fn lookup_word(
             db::save_oxford_cache(&connection, &requested_lemma, &oxford_payload)
                 .map_err(|error| error.to_string())?;
         }
-        if !context_key.is_empty() {
+        if !context_key.is_empty() && lookup.has_context_meaning() {
             let payload = serde_json::to_string(&lookup).map_err(|error| error.to_string())?;
             db::save_context_cache(&connection, &canonical_lemma, &context_key, &payload)
                 .map_err(|error| error.to_string())?;

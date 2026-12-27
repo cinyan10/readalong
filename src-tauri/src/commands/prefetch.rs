@@ -14,8 +14,10 @@ pub fn start_definition_prefetch_worker(db_path: PathBuf, running: Arc<AtomicBoo
             let claim = db::connect(&db_path).and_then(|connection| {
                 db::set_definition_prefetch_job_status(&connection, &job, "running", "")
             });
-            if claim.is_err() {
-                break;
+            match claim {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => break,
             }
 
             let result = prefetch_definition(&db_path, &job).await;
@@ -48,27 +50,21 @@ pub fn start_definition_prefetch_worker(db_path: PathBuf, running: Arc<AtomicBoo
 
 async fn prefetch_definition(db_path: &Path, job: &db::DefinitionPrefetchJob) -> anyhow::Result<()> {
     let lemma_candidates = crate::dictionary::cache_lemma_candidates(&job.word, &job.root_word);
-    let (cached_oxford, cached_context) = {
+    let cached_oxford = {
         let connection = db::connect(db_path)?;
         let mut oxford = None;
-        let mut context = None;
         for lemma in &lemma_candidates {
-            if context.is_none() {
-                context = db::get_context_cache(&connection, lemma, &job.context_key)?;
+            if let Some(payload) = db::get_context_cache(&connection, lemma, &job.context_key)? {
+                if crate::dictionary::cached_image_aware_lookup(&payload).is_some() {
+                    return Ok(());
+                }
             }
             if oxford.is_none() {
                 oxford = db::get_oxford_cache(&connection, lemma)?;
             }
-            if context.is_some() && oxford.is_some() {
-                break;
-            }
         }
-        (oxford, context)
+        oxford
     };
-
-    if cached_context.is_some() {
-        return Ok(());
-    }
 
     let requested_lemma = crate::dictionary::normalize_cache_lemma(&job.word, &job.root_word);
     let (lookup, oxford_payload) = crate::dictionary::lookup_word_with_cached_data(
@@ -79,8 +75,10 @@ async fn prefetch_definition(db_path: &Path, job: &db::DefinitionPrefetchJob) ->
         cached_oxford,
         None,
         None,
+        || db::ensure_word_saved(db_path, &job.root_word, None),
     )
     .await?;
+    db::ensure_word_saved(db_path, &job.root_word, None)?;
     let canonical_lemma = crate::dictionary::normalize_cache_lemma(&lookup.word, "");
     if canonical_lemma.is_empty() {
         return Ok(());
@@ -92,6 +90,9 @@ async fn prefetch_definition(db_path: &Path, job: &db::DefinitionPrefetchJob) ->
         if canonical_lemma != requested_lemma && !requested_lemma.is_empty() {
             db::save_oxford_cache(&connection, &requested_lemma, &oxford_payload)?;
         }
+    }
+    if !lookup.has_context_meaning() {
+        anyhow::bail!("Contextual meaning unavailable.");
     }
     let payload = serde_json::to_string(&lookup)?;
     db::save_context_cache(&connection, &canonical_lemma, &job.context_key, &payload)?;

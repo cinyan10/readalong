@@ -2176,6 +2176,7 @@ export function ReaderView({
         if (lookupRequestRef.current !== requestId) {
           return;
         }
+        if (cachedEntry && !result.in_context_meaning.trim()) return;
         setLookupDialog((dialog) => dialog ? { ...dialog, loading: false, enriching: false, error: null, result } : dialog);
       })
       .catch((error) => {

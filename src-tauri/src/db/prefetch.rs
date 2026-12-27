@@ -194,12 +194,13 @@ pub fn set_definition_prefetch_job_status(
     job: &DefinitionPrefetchJob,
     status: &str,
     last_error: &str,
-) -> Result<()> {
-    connection.execute(
+) -> Result<bool> {
+    let updated = connection.execute(
         r#"
         UPDATE definition_prefetch_jobs
         SET status = ?, last_error = ?, updated_at = ?
         WHERE book_id = ? AND block_index = ? AND token_index = ?
+          AND root_word = ? AND status = ?
         "#,
         params![
             status,
@@ -208,12 +209,19 @@ pub fn set_definition_prefetch_job_status(
             job.book_id,
             job.block_index,
             job.token_index as i64,
+            job.root_word,
+            if status == "running" { "pending" } else { "running" },
         ],
     )?;
-    Ok(())
+    Ok(updated > 0)
 }
 
 pub fn reset_definition_prefetch_jobs(connection: &Connection) -> Result<bool> {
+    // Older versions left work queued after its saved word was removed.
+    connection.execute(
+        "DELETE FROM definition_prefetch_jobs WHERE root_word NOT IN (SELECT root_word FROM wordlist_entries)",
+        [],
+    )?;
     let updated = connection.execute(
         r#"
         UPDATE definition_prefetch_jobs

@@ -12,7 +12,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Skeleton } from "@/components/ui/skeleton";
 import { ThemeModeControl } from "@/components/ThemeModeControl";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { formatSavedAt, highlightContextWord, upsertWordlistEntry } from "./wordlist-utils";
+import { formatSavedAt, hasWordlistAiEnrichment, highlightContextWord, upsertWordlistEntry } from "./wordlist-utils";
 
 export function WordlistView({
   onBack,
@@ -106,14 +106,14 @@ export function WordlistView({
                     <span>{formatSavedAt(entry.created_at)}</span>
                   </span>
                   <span className="wordlist-context">{highlightContextWord(entry.context, entry.original_word)}</span>
-                  {entry.definition ? (
+                  {entry.definition && hasWordlistAiEnrichment(entry) ? (
                     <span className="wordlist-definition">
                       <span>{entry.simple_meaning || entry.definition}</span>
                       {entry.in_context_meaning ? <span>{entry.in_context_meaning}</span> : null}
                       {entry.definition_examples[0] ? <em>{entry.definition_examples[0]}</em> : null}
                     </span>
-                  ) : entry.definition_lookup_error ? (
-                    <span className="wordlist-error">{entry.definition_lookup_error}</span>
+                  ) : entry.definition_lookup_error || entry.definition ? (
+                    <span className="wordlist-error">{entry.definition_lookup_error || "Contextual meaning unavailable."}</span>
                   ) : (
                     <span className="wordlist-muted">Looking up definition...</span>
                   )}

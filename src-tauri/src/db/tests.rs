@@ -764,13 +764,51 @@ mod tests {
     }
 
     #[test]
-    fn deletes_wordlist_entry_by_root() {
+    fn deleting_a_word_cancels_pending_and_failed_prefetches() {
         let connection = frequency_test_connection();
         save_wordlist_entry(&connection, 1, 1, 2, 2, "wugalpha", "wugalpha", "", "")
             .expect("entry");
+        assert!(mark_read_block_and_enqueue_blue_prefetch(&connection, 1, 2).unwrap());
+        let failed = next_definition_prefetch_job(&connection).unwrap().unwrap();
+        assert!(set_definition_prefetch_job_status(&connection, &failed, "running", "").unwrap());
+        assert!(set_definition_prefetch_job_status(&connection, &failed, "failed", "offline").unwrap());
+        let pending = next_definition_prefetch_job(&connection).unwrap().unwrap();
 
         assert!(delete_wordlist_entry(&connection, "wugalpha").expect("delete"));
         assert!(list_wordlist_entries(&connection).expect("entries").is_empty());
+        assert!(!set_definition_prefetch_job_status(&connection, &pending, "running", "").unwrap());
+        assert!(!reset_definition_prefetch_jobs(&connection).unwrap());
+        assert!(next_definition_prefetch_job(&connection).unwrap().is_none());
+    }
+
+    #[test]
+    fn background_enrichment_rechecks_the_saved_word_before_sending_context() {
+        let path = std::env::temp_dir().join(format!(
+            "readalong-wordlist-{}-{}.sqlite3", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let connection = frequency_test_connection();
+        connection.execute("VACUUM INTO ?", params![path.to_string_lossy()]).unwrap();
+        let db = Connection::open(&path).unwrap();
+        let entry = save_wordlist_entry(&db, 1, 1, 2, 2, "wugalpha", "wugalpha", "", "").unwrap();
+        assert!(ensure_word_saved(&path, "wugalpha", Some(entry.id)).is_ok());
+        assert!(ensure_word_saved(&path, "wugalpha", None).is_ok());
+        delete_wordlist_entry(&db, "wugalpha").unwrap();
+        assert!(ensure_word_saved(&path, "wugalpha", None).is_err());
+        save_wordlist_entry(&db, 1, 1, 2, 2, "wugalpha", "wugalpha", "", "").unwrap();
+        assert!(ensure_word_saved(&path, "wugalpha", Some(entry.id)).is_err());
+        drop(db);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn startup_drops_prefetches_left_over_from_old_deletions() {
+        let connection = frequency_test_connection();
+        connection.execute("DROP TRIGGER cancel_word_prefetch", []).unwrap();
+        save_wordlist_entry(&connection, 1, 1, 2, 2, "wugalpha", "wugalpha", "", "").unwrap();
+        assert!(mark_read_block_and_enqueue_blue_prefetch(&connection, 1, 2).unwrap());
+        delete_wordlist_entry(&connection, "wugalpha").unwrap();
+        assert!(!reset_definition_prefetch_jobs(&connection).unwrap());
+        assert!(next_definition_prefetch_job(&connection).unwrap().is_none());
     }
 
     #[test]

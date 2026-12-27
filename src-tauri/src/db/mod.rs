@@ -224,6 +224,11 @@ CREATE TABLE IF NOT EXISTS definition_prefetch_jobs (
     PRIMARY KEY(book_id, block_index, token_index)
 );
 
+CREATE TRIGGER IF NOT EXISTS cancel_word_prefetch AFTER DELETE ON wordlist_entries
+BEGIN
+    DELETE FROM definition_prefetch_jobs WHERE root_word = OLD.root_word;
+END;
+
 CREATE INDEX IF NOT EXISTS idx_books_title ON books(title);
 CREATE INDEX IF NOT EXISTS idx_book_chapters_book ON book_chapters(book_id, chapter_index);
 CREATE INDEX IF NOT EXISTS idx_chapter_blocks_book ON chapter_blocks(book_id, chapter_index, block_index);

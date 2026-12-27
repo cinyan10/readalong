@@ -113,6 +113,19 @@ pub fn wordlist_entry_for_lookup(
     wordlist_entry_by_id(connection, entry_id)
 }
 
+pub fn ensure_word_saved(path: &Path, root_word: &str, entry_id: Option<i64>) -> Result<()> {
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let saved: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wordlist_entries WHERE root_word = ?1 AND (?2 IS NULL OR id = ?2))",
+        params![root_word, entry_id],
+        |row| row.get(0),
+    )?;
+    if !saved {
+        return Err(anyhow!("The word is no longer saved."));
+    }
+    Ok(())
+}
+
 pub fn update_wordlist_entry_lookup(
     connection: &Connection,
     entry_id: i64,

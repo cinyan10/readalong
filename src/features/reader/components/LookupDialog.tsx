@@ -117,7 +117,20 @@ export function LookupDialog({
             </div>
           ) : null}
 
-          {!choice?.definition ? <LookupSection title="Simple meaning" body={result.simple_meaning} /> : null}
+          {!lookup.enriching && !result.in_context_meaning.trim() ? (
+            <p role="status" className="text-xs text-muted-foreground">Contextual meaning unavailable. Refresh to try again.</p>
+          ) : null}
+
+          {!choice?.matched && !result.in_context_meaning.trim() ? (
+            <section className="lookup-section">
+              <h3>Oxford definitions</h3>
+              {result.definitions.map((sense) => (
+                <p key={`${sense.entry_id}:${sense.number}`}>
+                  <b>{sense.word_type} {sense.number}. </b>{sense.definition}
+                </p>
+              ))}
+            </section>
+          ) : null}
 
           {choice?.matched && choice.definition ? (
             <section className="lookup-section">

@@ -51,6 +51,12 @@ pub struct DictionaryLookup {
     pub original_meaning: String,
 }
 
+impl DictionaryLookup {
+    pub fn has_context_meaning(&self) -> bool {
+        !self.in_context_meaning.trim().is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct OxfordEntry {
     entry_id: String,
@@ -87,7 +93,7 @@ pub async fn lookup_word(
     cefr_level: String,
     root_word: String,
 ) -> Result<DictionaryLookup> {
-    lookup_word_with_cached_data(word, context, cefr_level, root_word, None, None, None)
+    lookup_word_with_cached_data(word, context, cefr_level, root_word, None, None, None, || Ok(()))
         .await
         .map(|(lookup, _)| lookup)
 }
@@ -100,6 +106,7 @@ pub async fn lookup_word_with_cached_data(
     cached_oxford: Option<String>,
     cached_context: Option<String>,
     on_definitions: Option<Box<dyn Fn(DictionaryLookup) + Send + Sync>>,
+    check_active: impl Fn() -> Result<()>,
 ) -> Result<(DictionaryLookup, String)> {
     let selected_word =
         normalize_word(&word).ok_or_else(|| anyhow!("Select one English word to look up."))?;
@@ -121,7 +128,7 @@ pub async fn lookup_word_with_cached_data(
     let mut last_error = None;
     let (mut entries, mut definitions) = if let Some(payload) = cached_oxford.as_deref() {
         match serde_json::from_str::<OxfordCachePayload>(payload) {
-            Ok(payload) if !payload.definitions.is_empty() => {
+            Ok(payload) if !payload.entries.is_empty() && !payload.definitions.is_empty() => {
                 (payload.entries, payload.definitions)
             }
             _ => (Vec::new(), Vec::new()),
@@ -191,6 +198,8 @@ pub async fn lookup_word_with_cached_data(
         );
     }
 
+    // A background job may have been cancelled while Oxford was responding.
+    check_active()?;
     let explain_immediately = on_definitions.is_none();
     let mut choice = choose_definition(&client, &selected_word, &context, &definitions, explain_immediately).await;
     if choice.matched == Some(false) {
@@ -202,6 +211,7 @@ pub async fn lookup_word_with_cached_data(
                     .flat_map(|entry| entry.definitions.clone()),
             );
             entries.extend(additional_entries);
+            check_active()?;
             choice = choose_definition(&client, &selected_word, &context, &definitions, explain_immediately).await;
         }
     }
@@ -212,7 +222,13 @@ pub async fn lookup_word_with_cached_data(
                 &selected_word, &cefr_level, &entries, &definitions, choice.clone(),
             ));
         }
-        choice = choose_definition(&client, &selected_word, &context, &selected_definitions, true).await;
+        if choice.matched.is_some() {
+            check_active()?;
+            let explanation = choose_definition(&client, &selected_word, &context, &selected_definitions, true).await;
+            if explanation.matched.is_some() {
+                choice = explanation;
+            }
+        }
     }
     let lookup = build_lookup(&selected_word, &cefr_level, &entries, &definitions, choice);
     let cache_payload = serde_json::to_string(&OxfordCachePayload {
@@ -229,18 +245,19 @@ fn build_lookup(
     definitions: &[DictionaryDefinition],
     choice: AiDefinitionChoice,
 ) -> DictionaryLookup {
-    let selected_definition = choice
+    let confirmed = choice
         .entry_id
         .as_ref()
+        .filter(|_| choice.matched == Some(true))
         .and_then(|entry_id| {
             choice.definition_number.and_then(|number| {
                 definitions.iter().find(|definition| {
                     definition.entry_id == *entry_id && definition.number == number
                 })
             })
-        })
-        .or_else(|| definitions.first())
-        .expect("definitions checked above");
+        });
+    // Keep pronunciation and headword metadata even when no sense was selected.
+    let selected_definition = confirmed.unwrap_or(&definitions[0]);
     let selected_entry = entries
         .iter()
         .find(|entry| entry.entry_id == selected_definition.entry_id)
@@ -250,17 +267,18 @@ fn build_lookup(
     let simple_meaning = choice
         .simple_meaning
         .clone()
-        .unwrap_or_else(|| selected_definition.definition.clone());
+        .or_else(|| confirmed.map(|sense| sense.definition.clone()))
+        .unwrap_or_default();
     let in_context_meaning = choice.in_context_meaning.clone().unwrap_or_default();
     let original_meaning = choice.original_meaning.clone().unwrap_or_default();
     let image_query = choice.image_query_for(selected_definition);
-    let dictionary_choice = choice.into_dictionary_choice(selected_definition);
+    let dictionary_choice = choice.into_dictionary_choice(confirmed);
 
     DictionaryLookup {
         image_query,
         word: selected_entry.word.clone(),
         selected_word: selected_word.to_owned(),
-        word_type: selected_entry.word_type.clone(),
+        word_type: confirmed.map(|sense| sense.word_type.clone()).unwrap_or_default(),
         cefr_level: if selected_entry.cefr_level.is_empty() {
             cefr_level.to_owned()
         } else {
@@ -277,10 +295,12 @@ fn build_lookup(
     }
 }
 
-fn cached_image_aware_lookup(payload: &str) -> Option<DictionaryLookup> {
+pub(crate) fn cached_image_aware_lookup(payload: &str) -> Option<DictionaryLookup> {
     let value: serde_json::Value = serde_json::from_str(payload).ok()?;
     value.get("image_query")?;
-    serde_json::from_value(value).ok()
+    serde_json::from_value::<DictionaryLookup>(value)
+        .ok()
+        .filter(DictionaryLookup::has_context_meaning)
 }
 
 pub fn normalize_cache_lemma(word: &str, root_word: &str) -> String {
@@ -427,7 +447,7 @@ fn parse_definitions(
     definitions
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 struct AiDefinitionChoice {
     image_query: Option<String>,
     entry_id: Option<String>,
@@ -453,24 +473,15 @@ impl AiDefinitionChoice {
             .map(str::to_owned)
     }
 
-    fn into_dictionary_choice(self, fallback: &DictionaryDefinition) -> DictionaryChoice {
-        let definition_number = self.definition_number;
-        let matched = self.matched.unwrap_or(definition_number.is_some());
-        let definition = if matched {
-            fallback.definition.clone()
-        } else {
-            self.in_context_meaning
-                .clone()
-                .or(self.simple_meaning.clone())
-                .unwrap_or_else(|| fallback.definition.clone())
-        };
+    fn into_dictionary_choice(self, selected: Option<&DictionaryDefinition>) -> DictionaryChoice {
         DictionaryChoice {
-            entry_id: self.entry_id,
-            definition_number,
-            definition,
-            examples: fallback.examples.clone(),
+            entry_id: selected.map(|sense| sense.entry_id.clone()),
+            definition_number: selected.map(|sense| sense.number),
+            definition: selected.map(|sense| sense.definition.clone())
+                .or(self.in_context_meaning).unwrap_or_default(),
+            examples: selected.map(|sense| sense.examples.clone()).unwrap_or_default(),
             ai_explanation: self.explanation.unwrap_or_default(),
-            matched,
+            matched: selected.is_some(),
         }
     }
 }
@@ -482,17 +493,8 @@ async fn choose_definition(
     definitions: &[DictionaryDefinition],
     explain: bool,
 ) -> AiDefinitionChoice {
-    let fallback = || {
-        let mut choice = fallback_choice(definitions);
-        if !explain {
-            choice.matched = None;
-            choice.entry_id = None;
-            choice.definition_number = None;
-        }
-        choice
-    };
     let Some(api_key) = env_value("DEEPSEEK_API_KEY") else {
-        return fallback();
+        return AiDefinitionChoice::default();
     };
     let model = env_value("DEEPSEEK_MODEL").unwrap_or_else(|| "deepseek-v4-flash".to_string());
     let candidates = definitions
@@ -553,14 +555,14 @@ async fn choose_definition(
         .body(payload.to_string())
         .send()
         .await;
-    let Ok(response) = response else {
-        return fallback();
+    let Ok(response) = response.and_then(reqwest::Response::error_for_status) else {
+        return AiDefinitionChoice::default();
     };
     let Ok(body) = response.text().await else {
-        return fallback();
+        return AiDefinitionChoice::default();
     };
     let Ok(data) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return fallback();
+        return AiDefinitionChoice::default();
     };
     let Some(content) = data
         .get("choices")
@@ -569,38 +571,30 @@ async fn choose_definition(
         .and_then(|message| message.get("content"))
         .and_then(|content| content.as_str())
     else {
-        return fallback();
+        return AiDefinitionChoice::default();
     };
+    parse_definition_choice(content, definitions, explain)
+}
+
+fn parse_definition_choice(
+    content: &str,
+    definitions: &[DictionaryDefinition],
+    explain: bool,
+) -> AiDefinitionChoice {
     let Ok(parsed) = serde_json::from_str::<AiDefinitionChoice>(&extract_json(content)) else {
-        return fallback();
+        return AiDefinitionChoice::default();
     };
-    if let (Some(entry_id), Some(number)) = (&parsed.entry_id, parsed.definition_number) {
-        if definitions
-            .iter()
-            .any(|definition| definition.entry_id == *entry_id && definition.number == number)
-        {
-            return parsed;
-        }
+    if explain && parsed.in_context_meaning.as_deref().unwrap_or_default().trim().is_empty() {
+        return AiDefinitionChoice::default();
     }
-    if parsed.matched == Some(false)
-        && (!explain || parsed
-            .in_context_meaning
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .len()
-            > 3
-            || parsed
-                .simple_meaning
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .len()
-                > 3)
-    {
-        return parsed;
+    match parsed.matched {
+        Some(true) if definitions.iter().any(|sense| {
+            parsed.entry_id.as_deref() == Some(&sense.entry_id)
+                && parsed.definition_number == Some(sense.number)
+        }) => parsed,
+        Some(false) if parsed.entry_id.is_none() && parsed.definition_number.is_none() => parsed,
+        _ => AiDefinitionChoice::default(),
     }
-    fallback()
 }
 
 fn selected_definitions(choice: &AiDefinitionChoice, definitions: &[DictionaryDefinition]) -> Vec<DictionaryDefinition> {
@@ -614,20 +608,6 @@ fn selected_definitions(choice: &AiDefinitionChoice, definitions: &[DictionaryDe
         }
     }
     definitions.to_vec()
-}
-
-fn fallback_choice(definitions: &[DictionaryDefinition]) -> AiDefinitionChoice {
-    let first = definitions.first();
-    AiDefinitionChoice {
-        image_query: None,
-        entry_id: first.map(|definition| definition.entry_id.clone()),
-        definition_number: first.map(|definition| definition.number),
-        simple_meaning: first.map(|definition| definition.definition.clone()),
-        in_context_meaning: None,
-        original_meaning: None,
-        explanation: None,
-        matched: Some(first.is_some()),
-    }
 }
 
 fn candidate_urls(html: &str, source_url: &str, word: &str) -> Vec<String> {
@@ -1024,7 +1004,15 @@ mod tests {
         let entry = parse_oxford_entry(HTML, "https://example.com/answer_1", "answer");
         let definitions = entry.definitions.clone();
         let entries = vec![entry];
-        let partial = build_lookup("answers", "A1", &entries, &definitions, fallback_choice(&definitions));
+        let selection = AiDefinitionChoice {
+            entry_id: Some(definitions[0].entry_id.clone()),
+            definition_number: Some(definitions[0].number),
+            matched: Some(true),
+            ..Default::default()
+        };
+        let partial = build_lookup("answers", "A1", &entries, &definitions, selection);
+        assert!(partial.context_definition.matched);
+        assert!(!partial.has_context_meaning());
         assert_eq!(partial.selected_word, "answers");
         assert_eq!(partial.definitions.len(), definitions.len());
         assert!(!partial.definitions.is_empty());
@@ -1058,9 +1046,53 @@ mod tests {
         let selected = selected_definitions(&choice, &definitions);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].definition, "a language");
-        let failed_explanation = fallback_choice(&selected);
-        assert_eq!(failed_explanation.definition_number, Some(3));
-        assert!(failed_explanation.in_context_meaning.is_none());
+        let failed_explanation = parse_definition_choice("{}", &selected, true);
+        assert!(failed_explanation.matched.is_none());
+    }
+
+    #[test]
+    fn unavailable_or_invalid_context_does_not_select_or_cache_the_first_sense() {
+        let entry = parse_oxford_entry(HTML, "https://example.com/answer_1", "answer");
+        let definitions = entry.definitions.clone();
+        let entries = vec![entry];
+        for response in ["", "not JSON", "{}", r#"{"matched":true,"entry_id":"unknown","definition_number":1,"in_context_meaning":"wrong"}"#] {
+            let choice = parse_definition_choice(response, &definitions, true);
+            let mut lookup = build_lookup("answers", "A1", &entries, &definitions, choice);
+            assert!(!lookup.context_definition.matched);
+            assert!(lookup.context_definition.definition_number.is_none());
+            assert!(lookup.context_definition.definition.is_empty());
+            assert!(lookup.context_definition.examples.is_empty());
+            assert!(lookup.simple_meaning.is_empty());
+            assert!(!lookup.definitions.is_empty());
+            assert!(!lookup.has_context_meaning());
+
+            // Previous releases persisted the first sense on a service failure.
+            lookup.context_definition.matched = true;
+            lookup.context_definition.definition_number = Some(definitions[0].number);
+            lookup.context_definition.definition = definitions[0].definition.clone();
+            lookup.simple_meaning = definitions[0].definition.clone();
+            assert!(cached_image_aware_lookup(&serde_json::to_string(&lookup).unwrap()).is_none());
+        }
+        let unmatched = parse_definition_choice(
+            r#"{"matched":false,"in_context_meaning":"An idiomatic use."}"#, &definitions, true,
+        );
+        let lookup = build_lookup("answers", "A1", &entries, &definitions, unmatched);
+        assert!(lookup.has_context_meaning());
+        assert!(!lookup.context_definition.matched);
+        assert!(lookup.context_definition.examples.is_empty());
+    }
+
+    #[test]
+    fn cancelled_lookup_stops_before_sending_context() {
+        let entry = parse_oxford_entry(HTML, "https://example.com/answer_1", "answer");
+        let cache = serde_json::to_string(&OxfordCachePayload {
+            definitions: entry.definitions.clone(), entries: vec![entry],
+        }).unwrap();
+        let result = tauri::async_runtime::block_on(lookup_word_with_cached_data(
+            "answer".into(), "She gave an answer.".into(), "A1".into(), "answer".into(),
+            Some(cache), None, None, || Err(anyhow!("cancelled")),
+        ));
+        assert_eq!(result.unwrap_err().to_string(), "cancelled");
     }
 
     #[test]
@@ -1095,6 +1127,7 @@ mod tests {
                 assert!(partial.image_query.is_none());
                 callback_received.store(true, std::sync::atomic::Ordering::SeqCst);
             })),
+            || Ok(()),
         )).unwrap();
         assert!(received.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(result.context_definition.definition_number, Some(3));
@@ -1127,7 +1160,7 @@ mod tests {
         choice.matched = Some(true);
         choice.entry_id = Some("bank_2".into());
         assert!(choice.image_query_for(&definition).is_none());
-        assert!(fallback_choice(&[definition]).image_query.is_none());
+        assert!(AiDefinitionChoice::default().image_query.is_none());
 
         for word in ["freedom", "figurative apple", "uncertain noun"] {
             let choice: AiDefinitionChoice = serde_json::from_value(json!({
