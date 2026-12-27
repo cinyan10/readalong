@@ -1,3 +1,5 @@
+use crate::db::readable_audio_parts as readable_book_audio_parts;
+
 #[tauri::command]
 pub fn list_books(state: State<'_, AppState>) -> Result<Vec<BookSummary>, String> {
     let connection = state
@@ -17,12 +19,19 @@ fn populate_book_audio_availability(
 ) -> anyhow::Result<()> {
     let parts = readable_book_audio_parts(connection, book.id)?;
     let total_parts = parts.len() as i64;
-    let mut generated_parts = 0_i64;
-    for part in parts {
-        if part_audio_is_available(connection, book.id, &part)? {
-            generated_parts += 1;
+    let generated_parts = match audio_voice(connection, book.id) {
+        Ok(voice) => {
+            let available = db::available_audio_parts(connection, book.id, &voice)?;
+            parts
+                .iter()
+                .filter(|part| available.contains(&(part.chapter_index, part.part_index)))
+                .count() as i64
         }
-    }
+        Err(error) => {
+            eprintln!("Could not check audio for book {}. {error}", book.id);
+            0
+        }
+    };
 
     book.audio_generated_parts = generated_parts;
     book.audio_total_parts = total_parts;
@@ -44,50 +53,43 @@ pub fn list_missing_book_audio_parts(
         .lock()
         .map_err(|_| "Database lock failed.".to_string())?;
     let parts = readable_book_audio_parts(&connection, book_id).map_err(|error| error.to_string())?;
-    parts
+    let voice = audio_voice(&connection, book_id)?;
+    let available = db::available_audio_parts(&connection, book_id, &voice)
+        .map_err(|error| error.to_string())?;
+    Ok(parts
         .into_iter()
-        .filter_map(|part| match part_audio_is_available(&connection, book_id, &part) {
-            Ok(true) => None,
-            Ok(false) => Some(Ok(part)),
-            Err(error) => Some(Err(error.to_string())),
-        })
-        .collect()
+        .filter(|part| !available.contains(&(part.chapter_index, part.part_index)))
+        .collect())
 }
 
-fn readable_book_audio_parts(
-    connection: &rusqlite::Connection,
-    book_id: i64,
-) -> anyhow::Result<Vec<BookAudioPart>> {
-    let Some(reader) = db::get_reader(connection, book_id)? else {
-        return Ok(Vec::new());
-    };
-    let mut parts = Vec::new();
-    for chapter in reader.chapters {
-        for part in chapter.parts {
-            if !db::part_audio_paragraphs(connection, book_id, chapter.chapter_index, part.part_index)?.is_empty() {
-                parts.push(BookAudioPart {
-                    chapter_index: chapter.chapter_index,
-                    part_index: part.part_index,
-                });
-            }
-        }
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_audio_settings_do_not_hide_books() {
+        let root = std::env::temp_dir().join(format!(
+            "readalong-library-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let connection = db::connect(&root.join("reader.sqlite3")).unwrap();
+        fs::write(root.join("tts-settings.json"), "{").unwrap();
+        connection.execute_batch(
+            "INSERT INTO books (id, slug, title, content_hash, original_filename, stored_path, created_at, updated_at)
+               VALUES (1, 'story', 'Story', 'hash', 'story.epub', 'story.epub', '', '');
+             INSERT INTO book_chapters VALUES (1, 0, 'Chapter 1', 'chapter1.xhtml', 0, 0);
+             INSERT INTO chapter_blocks (book_id, chapter_index, block_index, kind, text)
+               VALUES (1, 0, 0, 'paragraph', 'Hello.');",
+        ).unwrap();
+        let mut book = db::list_books(&connection).unwrap().remove(0);
+        populate_book_audio_availability(&connection, &mut book).unwrap();
+        assert_eq!(book.title, "Story");
+        assert_eq!((book.audio_generated_parts, book.audio_total_parts), (0, 1));
+        assert!(audio_voice(&connection, book.id).is_err());
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
     }
-    Ok(parts)
-}
-
-fn part_audio_is_available(
-    connection: &rusqlite::Connection,
-    book_id: i64,
-    part: &BookAudioPart,
-) -> anyhow::Result<bool> {
-    Ok(db::get_part_audio(
-        connection,
-        book_id,
-        part.chapter_index,
-        part.part_index,
-        &audio_voice(connection, book_id).map_err(|e| anyhow::anyhow!(e))?,
-    )?
-    .is_some_and(|audio| Path::new(&audio.audio_path).exists()))
 }
 
 #[tauri::command]

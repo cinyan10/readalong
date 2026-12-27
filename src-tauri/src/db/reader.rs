@@ -74,9 +74,12 @@ pub fn get_reader(connection: &Connection, book_id: i64) -> Result<Option<Reader
             progress_percent: 0.0,
         });
     let mut progress = normalize_reading_progress(progress, &chapters);
-    if let Some(percent) =
-        progress_percent_for_block(connection, book_id, progress.last_block_index)?
-    {
+    if let Some(percent) = progress_percent_for_block_in_chapters(
+        connection,
+        book_id,
+        progress.last_block_index,
+        &chapters,
+    )? {
         progress.progress_percent = percent;
     }
     let bookmark = connection
@@ -159,7 +162,6 @@ pub fn get_chapter(
         FROM chapter_blocks
         WHERE book_id = ?
           AND block_index BETWEEN ? AND ?
-          AND NOT (kind = 'image' AND (asset_path LIKE '%Art_orn%' OR lower(COALESCE(asset_path, '')) LIKE '%orn%'))
         ORDER BY block_index
         "#,
     )?;
@@ -178,6 +180,9 @@ pub fn get_chapter(
     )?;
 
     let mut blocks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    blocks.retain(|block| {
+        block.kind != "image" || !block.asset_path.as_deref().is_some_and(is_divider_path)
+    });
     if let Some((stored_path, content_hash)) = book_asset_source {
         resolve_chapter_image_assets(
             connection,

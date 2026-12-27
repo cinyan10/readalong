@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS book_chapters (
     PRIMARY KEY(book_id, chapter_index)
 );
 
+CREATE TABLE IF NOT EXISTS book_divider_cache (
+    book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+    virtual_dividers TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chapter_blocks (
     book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     chapter_index INTEGER NOT NULL,
@@ -238,7 +243,7 @@ pub enum ImportOutcome {
     Skipped,
 }
 
-const WORD_FREQUENCY_ALGORITHM_VERSION: i64 = 8;
+const WORD_FREQUENCY_ALGORITHM_VERSION: i64 = 9;
 
 #[derive(Debug)]
 pub struct AudioParagraphSource {

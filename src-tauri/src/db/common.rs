@@ -1,18 +1,48 @@
-fn is_redundant_chapter_text(chapter_title: &str, text: &str) -> bool {
-    let normalized_title = normalize_inline(chapter_title);
-    let normalized_text = normalize_inline(text);
-    if normalized_text == normalized_title {
-        return true;
-    }
-    if let Some((number, title_without_number)) = normalized_title.split_once(' ') {
-        if number.chars().all(|character| character.is_ascii_digit())
-            && (normalized_text == number || normalized_text == title_without_number)
-        {
-            return true;
+fn heading_blocks_to_skip(chapter_title: &str, blocks: &[ChapterBlock]) -> usize {
+    let title = normalize_inline(chapter_title);
+    let mut paragraphs = blocks.iter().filter(|block| block.kind == "paragraph");
+    let Some(first) = paragraphs.next() else {
+        return 0;
+    };
+    let mut text = normalize_inline(&first.text);
+    let mut skip = 0;
+    // Some early imports include a whole chapter in a wrapper block. Only
+    // remove it when every word is repeated in the blocks that follow.
+    if text.len() > title.len() + 500 && text.starts_with(&title) {
+        let mut words = text.split_whitespace();
+        for paragraph in paragraphs.clone() {
+            if !paragraph
+                .text
+                .split_whitespace()
+                .all(|word| words.next() == Some(word))
+            {
+                break;
+            }
+            if words.clone().next().is_none() {
+                text = normalize_inline(&paragraphs.next().unwrap().text);
+                skip = 1;
+                break;
+            }
         }
     }
-    normalized_text.len() > normalized_title.len() + 500
-        && normalized_text.starts_with(&normalized_title)
+    if text == title {
+        return skip + 1;
+    }
+    if let Some((number, suffix)) = title.split_once(' ') {
+        if number.chars().all(|c| c.is_ascii_digit()) {
+            if text == number
+                && paragraphs
+                    .next()
+                    .is_some_and(|p| normalize_inline(&p.text) == suffix)
+            {
+                return skip + 2;
+            }
+            if text == suffix {
+                return skip + 1;
+            }
+        }
+    }
+    skip
 }
 
 fn normalize_inline(value: &str) -> String {
@@ -157,6 +187,7 @@ fn resolve_chapter_image_assets(
     };
     let assets_dir = data_dir.join("assets").join(content_hash);
 
+    let mut archive = None;
     for block in blocks {
         if block.kind != "image" {
             continue;
@@ -167,7 +198,13 @@ fn resolve_chapter_image_assets(
         if Path::new(&asset_path).exists() {
             continue;
         }
-        if let Some(local_path) = materialize_epub_asset(stored_path, &assets_dir, &asset_path)? {
+        if archive.is_none() {
+            archive = epub::Archive::open(stored_path).ok();
+        }
+        let Some(archive) = &mut archive else {
+            break;
+        };
+        if let Ok(Some(local_path)) = materialize_epub_asset(archive, &assets_dir, &asset_path) {
             connection.execute(
                 "UPDATE chapter_blocks SET asset_path = ? WHERE book_id = ? AND block_index = ?",
                 params![local_path, book_id, block.block_index],
@@ -180,17 +217,12 @@ fn resolve_chapter_image_assets(
 }
 
 fn materialize_epub_asset(
-    epub_path: &Path,
+    archive: &mut epub::Archive,
     assets_dir: &Path,
     asset_path: &str,
 ) -> Result<Option<String>> {
-    if asset_path.trim().is_empty() || Path::new(asset_path).exists() {
-        return Ok(Some(asset_path.to_string()));
-    }
-
-    let bytes = match epub::read_asset_bytes(epub_path, asset_path) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(None),
+    let Some(bytes) = archive.read_image(asset_path)? else {
+        return Ok(None);
     };
     let local_path = assets_dir
         .join("images")

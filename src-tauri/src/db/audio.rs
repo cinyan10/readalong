@@ -82,33 +82,8 @@ pub fn part_audio_paragraphs(
         return Err(anyhow!("Part not found."));
     };
 
-    let mut statement = connection.prepare(
-        r#"
-        SELECT block_index, kind, text, asset_path, alt
-        FROM chapter_blocks
-        WHERE book_id = ?
-          AND block_index BETWEEN ? AND ?
-          AND kind = 'paragraph'
-        ORDER BY block_index
-        "#,
-    )?;
-    let rows = statement.query_map(
-        params![book_id, part.start_block_index, part.end_block_index],
-        |row| {
-            Ok(ChapterBlock {
-                block_index: row.get(0)?,
-                kind: row.get(1)?,
-                text: row.get(2)?,
-                asset_path: row.get(3)?,
-                alt: row.get(4)?,
-                tokens: Vec::new(),
-            })
-        },
-    )?;
-    let blocks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(readable_chapter_blocks(&chapter.title, blocks)
+    Ok(readable_paragraphs(connection, book_id, &chapter, part, None)?
         .into_iter()
-        .filter(|block| !block.text.trim().is_empty())
         .map(|block| AudioParagraphSource {
             block_index: block.block_index,
             text: block.text,

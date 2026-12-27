@@ -83,71 +83,97 @@ fn block_markers(
     raw_chapters: &[RawChapterSummary],
 ) -> Result<Vec<BlockMarker>> {
     let mut statement = connection.prepare(
-        r#"
-        SELECT block_index, kind, asset_path
-        FROM chapter_blocks
-        WHERE book_id = ?
-        ORDER BY block_index
-        "#,
+        "SELECT block_index, asset_path FROM chapter_blocks
+         WHERE book_id = ? AND kind = 'image' ORDER BY block_index",
     )?;
     let rows = statement.query_map(params![book_id], |row| {
         Ok(BlockMarker {
             block_index: row.get(0)?,
-            kind: row.get(1)?,
-            asset_path: row.get(2)?,
+            kind: "image".to_string(),
+            asset_path: row.get(1)?,
             consumes_block: true,
         })
     })?;
-    let markers = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    if markers.iter().any(is_divider_marker) {
+    let mut markers = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !markers.is_empty() || raw_chapters.is_empty() {
+        markers.retain(is_divider_marker);
         return Ok(markers);
     }
 
-    let stored_path = connection
-        .query_row(
-            "SELECT stored_path FROM books WHERE id = ?",
-            params![book_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    let Some(stored_path) = stored_path else {
-        return Ok(markers);
-    };
-    let derived = derive_divider_markers(Path::new(&stored_path), raw_chapters);
-    if derived.is_empty() {
-        Ok(markers)
+    // CLI reads may run before the desktop app has upgraded the database.
+    let has_cache: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'book_divider_cache')",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut cached: Option<String> = if has_cache {
+        connection
+            .query_row(
+                "SELECT virtual_dividers FROM main.book_divider_cache WHERE book_id = ?",
+                [book_id],
+                |row| row.get(0),
+            )
+            .optional()?
     } else {
-        Ok(derived)
+        None
+    };
+    let is_temporary = !has_cache || connection.is_readonly(rusqlite::MAIN_DB)?;
+    if cached.is_none() && is_temporary {
+        connection.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS temp.book_divider_cache (
+                book_id INTEGER PRIMARY KEY, virtual_dividers TEXT NOT NULL
+            )",
+        )?;
+        cached = connection
+            .query_row(
+                "SELECT virtual_dividers FROM temp.book_divider_cache WHERE book_id = ?",
+                [book_id],
+                |row| row.get(0),
+            )
+            .optional()?;
     }
-}
-
-fn derive_divider_markers(
-    source_path: &Path,
-    raw_chapters: &[RawChapterSummary],
-) -> Vec<BlockMarker> {
-    let mut markers = Vec::new();
-    for chapter in raw_chapters {
-        let Ok(blocks) = epub::read_chapter_blocks(source_path, &chapter.source_href) else {
-            continue;
+    let positions: Vec<i64> = if let Some(json) = cached {
+        serde_json::from_str(&json)?
+    } else {
+        let path: String = connection.query_row(
+            "SELECT stored_path FROM books WHERE id = ?",
+            [book_id],
+            |row| row.get(0),
+        )?;
+        let Ok(mut archive) = epub::Archive::open(Path::new(&path)) else {
+            return Ok(Vec::new());
         };
-        let mut block_index = chapter.start_block_index;
-        for block in blocks {
-            match block.kind {
-                ExtractedBlockKind::Paragraph => block_index += 1,
-                ExtractedBlockKind::Image => {
-                    if block.asset_path.as_deref().is_some_and(is_divider_path) {
-                        markers.push(BlockMarker {
-                            block_index,
-                            kind: "image".to_string(),
-                            asset_path: block.asset_path,
-                            consumes_block: false,
-                        });
-                    }
+        let mut positions = Vec::new();
+        for chapter in raw_chapters {
+            let Ok(images) = epub::old_divider_offsets(&mut archive, &chapter.source_href) else {
+                return Ok(Vec::new());
+            };
+            for (offset, source) in images {
+                let index = chapter.start_block_index + offset;
+                if offset >= 0 && index <= chapter.end_block_index && is_divider_path(&source) {
+                    positions.push(index);
                 }
             }
         }
-    }
-    markers
+        connection.execute(
+            if is_temporary {
+                "INSERT OR IGNORE INTO temp.book_divider_cache (book_id, virtual_dividers) VALUES (?, ?)"
+            } else {
+                "INSERT OR IGNORE INTO main.book_divider_cache (book_id, virtual_dividers) VALUES (?, ?)"
+            },
+            params![book_id, serde_json::to_string(&positions)?],
+        )?;
+        positions
+    };
+    Ok(positions
+        .into_iter()
+        .map(|block_index| BlockMarker {
+            block_index,
+            kind: "image".to_string(),
+            asset_path: None,
+            consumes_block: false,
+        })
+        .collect())
 }
 
 fn build_reader_chapters(
@@ -217,15 +243,19 @@ fn build_chapter_parts(
         .iter()
         .filter(|marker| is_divider_marker(marker))
         .map(|marker| (marker.block_index, marker.consumes_block))
-        .filter(|(block_index, _)| {
-            *block_index > start_block_index && *block_index <= end_block_index
+        .filter(|(block_index, consumes_block)| {
+            (*block_index > start_block_index
+                || (!*consumes_block && *block_index == start_block_index))
+                && *block_index <= end_block_index
         })
         .collect::<Vec<_>>();
     splits.sort_unstable();
     splits.dedup();
 
     for (split_block_index, consumes_block) in splits {
-        if split_block_index > current_start {
+        if split_block_index > current_start
+            || (!consumes_block && split_block_index == current_start)
+        {
             parts.push(ChapterPartSummary {
                 part_index: parts.len() as i64,
                 title: format!("Part {}", parts.len() + 1),
@@ -251,21 +281,91 @@ fn build_chapter_parts(
 }
 
 fn is_divider_marker(marker: &BlockMarker) -> bool {
-    marker.kind == "image" && marker.asset_path.as_deref().is_some_and(is_divider_path)
+    marker.kind == "image"
+        && (!marker.consumes_block || marker.asset_path.as_deref().is_some_and(is_divider_path))
 }
 
 fn is_divider_path(path: &str) -> bool {
-    let lower = path.to_lowercase();
-    path.contains("Art_orn") || lower.contains("orn")
+    source_stem(&path.replace('\\', "/"))
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            let name = token.trim_end_matches(|c: char| c.is_ascii_digit());
+            name.eq_ignore_ascii_case("orn") || name.eq_ignore_ascii_case("ornament")
+        })
 }
 
 fn readable_chapter_blocks(chapter_title: &str, blocks: Vec<ChapterBlock>) -> Vec<ChapterBlock> {
+    let mut skip = heading_blocks_to_skip(chapter_title, &blocks);
     blocks
         .into_iter()
         .filter(|block| {
-            block.kind != "paragraph" || !is_redundant_chapter_text(chapter_title, &block.text)
+            if block.kind == "paragraph" && skip > 0 {
+                skip -= 1;
+                return false;
+            }
+            true
         })
         .collect()
+}
+
+fn readable_paragraphs(
+    connection: &Connection,
+    book_id: i64,
+    chapter: &ChapterSummary,
+    part: &ChapterPartSummary,
+    limit: Option<i64>,
+) -> Result<Vec<ChapterBlock>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT block_index, text FROM chapter_blocks
+         WHERE book_id = ? AND block_index BETWEEN ? AND ? AND kind = 'paragraph' AND trim(text) != ''
+         ORDER BY block_index LIMIT ?",
+    )?;
+    let rows = statement.query_map(
+        params![
+            book_id,
+            part.start_block_index,
+            part.end_block_index,
+            limit.unwrap_or(-1)
+        ],
+        |row| {
+            Ok(ChapterBlock {
+                block_index: row.get(0)?,
+                kind: "paragraph".into(),
+                text: row.get(1)?,
+                asset_path: None,
+                alt: String::new(),
+                tokens: Vec::new(),
+            })
+        },
+    )?;
+    let mut blocks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if part.part_index == 0 {
+        blocks = readable_chapter_blocks(&chapter.title, blocks);
+    }
+    blocks.retain(|block| !block.text.trim().is_empty());
+    Ok(blocks)
+}
+
+pub fn readable_audio_parts(
+    connection: &Connection,
+    book_id: i64,
+) -> Result<Vec<crate::models::BookAudioPart>> {
+    let raw = raw_chapter_summaries(connection, book_id)?;
+    let chapters = build_reader_chapters(&raw, &block_markers(connection, book_id, &raw)?)?;
+    let mut parts = Vec::new();
+    for chapter in chapters {
+        for part in &chapter.parts {
+            // Only a leading wrapper and a two-line heading can be suppressed.
+            let limit = if part.part_index == 0 { 4 } else { 1 };
+            if !readable_paragraphs(connection, book_id, &chapter, part, Some(limit))?.is_empty() {
+                parts.push(crate::models::BookAudioPart {
+                    chapter_index: chapter.chapter_index,
+                    part_index: part.part_index,
+                });
+            }
+        }
+    }
+    Ok(parts)
 }
 
 fn normalized_search_query(query: &str) -> Option<String> {
@@ -405,25 +505,27 @@ fn ensure_book_word_frequency_cache(connection: &Connection, book_id: i64) -> Re
     }
 
     let entries = build_book_word_frequency_entries(connection, book_id)?;
+    let transaction = connection
+        .is_autocommit()
+        .then(|| connection.unchecked_transaction())
+        .transpose()?;
     connection.execute(
         "DELETE FROM book_word_frequencies WHERE book_id = ?",
         params![book_id],
     )?;
+    let mut insert = connection.prepare(
+        "INSERT INTO book_word_frequencies (book_id, word_key, frequency_count, frequency_level)
+         VALUES (?, ?, ?, ?)",
+    )?;
     for (word_key, frequency) in entries {
-        connection.execute(
-            r#"
-            INSERT OR REPLACE INTO book_word_frequencies (
-                book_id, word_key, frequency_count, frequency_level
-            ) VALUES (?, ?, ?, ?)
-            "#,
-            params![
-                book_id,
-                word_key,
-                frequency.count as i64,
-                cefr_level_to_storage(frequency.level)
-            ],
-        )?;
+        insert.execute(params![
+            book_id,
+            word_key,
+            frequency.count as i64,
+            cefr_level_to_storage(frequency.level)
+        ])?;
     }
+    drop(insert);
     connection.execute(
         r#"
         INSERT OR REPLACE INTO book_word_frequency_cache (book_id, generated_at, algorithm_version)
@@ -431,6 +533,9 @@ fn ensure_book_word_frequency_cache(connection: &Connection, book_id: i64) -> Re
         "#,
         params![book_id, now_iso(), WORD_FREQUENCY_ALGORITHM_VERSION],
     )?;
+    if let Some(transaction) = transaction {
+        transaction.commit()?;
+    }
     Ok(())
 }
 

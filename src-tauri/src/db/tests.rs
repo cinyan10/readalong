@@ -250,13 +250,16 @@ mod tests {
 
     #[test]
     fn removes_repeated_chapter_heading_blocks_from_display_blocks() {
+        let body =
+            "It was Sunday. The clear skies provided a brief respite from the rainy season. "
+                .repeat(20);
         let blocks = readable_chapter_blocks(
             "4 Komachi Hikigaya is shrewdly scheming.",
             vec![
                 ChapterBlock {
                     block_index: 1,
                     kind: "paragraph".to_string(),
-                    text: "4 Komachi Hikigaya is shrewdly scheming. It was Sunday. The clear skies provided a brief respite from the rainy season. ".repeat(20),
+                    text: format!("4 Komachi Hikigaya is shrewdly scheming. {body}"),
                     asset_path: None,
                     alt: String::new(),
                     tokens: Vec::new(),
@@ -280,7 +283,7 @@ mod tests {
                 ChapterBlock {
                     block_index: 4,
                     kind: "paragraph".to_string(),
-                    text: "It was Sunday.".to_string(),
+                    text: body.clone(),
                     asset_path: None,
                     alt: String::new(),
                     tokens: Vec::new(),
@@ -290,7 +293,219 @@ mod tests {
 
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].block_index, 4);
-        assert_eq!(blocks[0].text, "It was Sunday.");
+        assert_eq!(blocks[0].text, body);
+    }
+
+    #[test]
+    fn preserves_unique_prose_starting_with_a_heading_and_later_title_matches() {
+        let connection = frequency_test_connection();
+        let long = format!(
+            "0: Headingonly was the first line. {}",
+            "A story. ".repeat(100)
+        );
+        connection
+            .execute(
+                "UPDATE chapter_blocks SET text = ? WHERE book_id = 1 AND block_index = 1",
+                [&long],
+            )
+            .unwrap();
+        connection.execute(
+            "UPDATE chapter_blocks SET text = '0: Headingonly' WHERE book_id = 1 AND block_index = 3",
+            [],
+        ).unwrap();
+        let chapter = get_chapter(&connection, 1, 1).unwrap().unwrap();
+        let paragraphs = part_audio_paragraphs(&connection, 1, 1, 0).unwrap();
+        assert_eq!((chapter.blocks.len(), paragraphs.len()), (3, 3));
+        assert_eq!(chapter.blocks[0].text, long);
+        assert_eq!(paragraphs[0].text, long);
+        assert_eq!(paragraphs[2].text, "0: Headingonly");
+        assert_eq!(search_book(&connection, 1, "first line").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_ornament_filenames_split_parts_and_hide_images() {
+        for path in ["Art_orn.jpg", "ART_ORN2.PNG", "Images/ornament-01.svg"] {
+            assert!(is_divider_path(path), "{path}");
+        }
+        for path in [
+            "Images/morning.jpg",
+            "Images/unicorn.png",
+            "orn/plate.jpg",
+            "corner.gif",
+        ] {
+            assert!(!is_divider_path(path), "{path}");
+        }
+        let connection = search_test_connection();
+        connection
+            .execute(
+                "UPDATE chapter_blocks SET asset_path = 'orn/morning.jpg' WHERE kind = 'image'",
+                [],
+            )
+            .unwrap();
+        let chapter = get_chapter(&connection, 1, 0).unwrap().unwrap();
+        assert_eq!(
+            chapter.blocks[2].asset_path.as_deref(),
+            Some("orn/morning.jpg")
+        );
+        let chapters = chapter_summaries(&connection, 1).unwrap();
+        assert_eq!(chapters[0].parts[0].end_block_index, 2);
+        connection
+            .execute(
+                "UPDATE chapter_blocks SET asset_path = 'Art_orn.jpg' WHERE kind = 'image'",
+                [],
+            )
+            .unwrap();
+        let chapter = get_chapter(&connection, 1, 0).unwrap().unwrap();
+        assert_eq!(chapter.blocks.len(), 2);
+        let chapters = chapter_summaries(&connection, 1).unwrap();
+        assert_eq!(chapters[0].parts[0].end_block_index, 1);
+    }
+
+    #[test]
+    fn failed_frequency_rebuild_preserves_the_previous_cache() {
+        let connection = frequency_test_connection();
+        ensure_book_word_frequency_cache(&connection, 1).unwrap();
+        let count = || {
+            connection
+                .query_row(
+                    "SELECT count(*) FROM book_word_frequencies WHERE book_id = 1",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let previous = count();
+        assert!(previous > 0);
+        connection
+            .execute_batch(
+                "UPDATE book_word_frequency_cache SET algorithm_version = 8;
+             CREATE TRIGGER reject_cache BEFORE INSERT ON book_word_frequencies
+             BEGIN SELECT RAISE(ABORT, 'failed insert'); END;",
+            )
+            .unwrap();
+        assert!(ensure_book_word_frequency_cache(&connection, 1).is_err());
+        assert_eq!(count(), previous);
+        assert!(connection.is_autocommit());
+    }
+
+    fn write_sample_epub(path: &Path, chapter: &[u8]) {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(fs::File::create_new(path).unwrap());
+        for (name, data) in [
+            ("META-INF/container.xml", br#"<container><rootfile full-path="book.opf"/></container>"#.as_slice()),
+            ("book.opf", br#"<package><manifest><item id="one" href="chapter1.xhtml"/></manifest><spine><itemref idref="one"/></spine></package>"#),
+            ("chapter1.xhtml", chapter),
+            ("Art_orn.jpg", b"sample image"),
+        ] {
+            writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    #[test]
+    fn imports_once_and_preserves_old_paragraph_positions_when_recovering_dividers() {
+        let root = std::env::temp_dir().join(format!(
+            "readalong-import-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let mut connection = connect(&root.join("reader.sqlite3")).unwrap();
+        let source = root.join("Story.epub");
+        write_sample_epub(
+            &source,
+            br#"<div>First<img src="Art_orn.jpg">tail</div><p>Second</p>"#,
+        );
+        assert!(matches!(
+            import_book(&mut connection, &root, &source).unwrap(),
+            ImportOutcome::Imported
+        ));
+        assert!(matches!(
+            import_book(&mut connection, &root, &source).unwrap(),
+            ImportOutcome::Skipped
+        ));
+        let book = get_reader(&connection, 1).unwrap().unwrap();
+        assert_eq!(book.title, "Story");
+        assert_eq!(book.chapters[0].parts.len(), 2);
+        assert_eq!(readable_audio_parts(&connection, 1).unwrap().len(), 2);
+        assert_eq!(
+            part_audio_paragraphs(&connection, 1, 0, 1).unwrap()[0].text,
+            "tail"
+        );
+        let stored: String = connection
+            .query_row("SELECT stored_path FROM books WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(fs::read(&stored).unwrap(), fs::read(&source).unwrap());
+        assert_eq!(fs::read_dir(root.join("books")).unwrap().count(), 1);
+
+        // Simulate the original paragraph-only storage of the same EPUB.
+        connection.execute_batch(
+            "DELETE FROM book_divider_cache;
+             DELETE FROM chapter_blocks WHERE block_index IN (1, 2);
+             UPDATE chapter_blocks SET text = 'First tail' WHERE block_index = 0;
+             UPDATE chapter_blocks SET block_index = 1 WHERE block_index = 3;
+             UPDATE book_chapters SET end_block_index = 1;
+             INSERT INTO reading_progress (book_id, last_read_at, last_block_index) VALUES (1, '', 1);",
+        ).unwrap();
+        let open_reader = || {
+            Connection::open_with_flags(
+                root.join("reader.sqlite3"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap()
+        };
+        let readonly = open_reader();
+        assert_eq!(readable_audio_parts(&readonly, 1).unwrap().len(), 2);
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM book_divider_cache", [], |row| row
+                    .get::<_, i64>(0),)
+                .unwrap(),
+            0
+        );
+        drop(readonly);
+        connection
+            .execute("DROP TABLE book_divider_cache", [])
+            .unwrap();
+        let unupgraded = open_reader();
+        assert_eq!(list_books(&unupgraded).unwrap().len(), 1);
+        assert_eq!(readable_audio_parts(&unupgraded, 1).unwrap().len(), 2);
+        drop(connection);
+        let connection = connect(&root.join("reader.sqlite3")).unwrap();
+        assert_eq!(readable_audio_parts(&connection, 1).unwrap().len(), 2);
+        fs::remove_file(stored).unwrap();
+        assert_eq!(readable_audio_parts(&unupgraded, 1).unwrap().len(), 2);
+        drop(unupgraded);
+        let reader = get_reader(&connection, 1).unwrap().unwrap();
+        assert_eq!(reader.chapters[0].parts[1].start_block_index, 1);
+        assert_eq!(reader.progress.last_block_index, 1);
+        assert_eq!(
+            part_audio_paragraphs(&connection, 1, 0, 1).unwrap()[0].text,
+            "Second"
+        );
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_chapter_before_writing_book_data() {
+        let root = std::env::temp_dir().join(format!(
+            "readalong-rejected-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let mut connection = connect(&root.join("reader.sqlite3")).unwrap();
+        let source = root.join("Oversized.epub");
+        write_sample_epub(&source, &vec![b'a'; 8 * 1024 * 1024 + 1]);
+        let error = import_book(&mut connection, &root, &source).err().unwrap();
+        assert!(error.to_string().contains("extraction limit"), "{error}");
+        assert!(list_books(&connection).unwrap().is_empty());
+        assert_eq!(fs::read_dir(root.join("books")).unwrap().count(), 0);
+        assert!(source.exists());
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
