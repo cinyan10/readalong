@@ -282,14 +282,16 @@ async fn generate_part_audio_inner(
         audio_voice(&connection, book_id)?
     };
     let remote = !read_tts_settings(&state.data_dir)?.url.is_empty();
-    let output_dir = state
+    let part_dir = state
         .data_dir
         .join("audio")
         .join(format!("book-{book_id}"))
         .join(format!("chapter-{chapter_index}"))
-        .join(format!("part-{part_index}"))
-        .join(&voice);
-    fs::create_dir_all(&output_dir).map_err(|error| error.to_string())?;
+        .join(format!("part-{part_index}"));
+    let voice_dir = part_dir.join(&voice);
+    fs::create_dir_all(&voice_dir).map_err(|error| error.to_string())?;
+    let mut files = PendingAudioFiles::create(&voice_dir, "render")?;
+    let output_dir = &files.dir;
 
     let request_path = output_dir.join("request.json");
     let response_path = output_dir.join("response.json");
@@ -332,7 +334,7 @@ async fn generate_part_audio_inner(
     };
     fs::write(
         &request_path,
-        generator_request_json(&request, &state.data_dir, Some(book_id))?,
+        generator_request_json(&request, &state.data_dir, Some((book_id, &part_dir)))?,
     )
     .map_err(|error| error.to_string())?;
 
@@ -377,7 +379,19 @@ async fn generate_part_audio_inner(
     )
     .map_err(|error| format!("Invalid generator response: {error}"))?;
 
-    let response_paragraphs = response.paragraphs.clone();
+    if response.voice != request.voice
+        || response.part_path != request.part_output_path
+        || !Path::new(&response.part_path).is_file()
+        || response.duration_seconds <= 0.0
+        || response.paragraphs.len() != request.paragraphs.len()
+        || response.paragraphs.iter().zip(&request.paragraphs).any(|(actual, expected)| {
+            actual.block_index != expected.block_index || actual.path != expected.output_path
+                || !Path::new(&actual.path).is_file() || actual.duration_seconds <= 0.0
+        })
+    {
+        return Err("The audio worker returned an incomplete or mismatched recording.".into());
+    }
+
     let generated = GeneratedPartAudio {
         book_id,
         chapter_index,
@@ -404,28 +418,10 @@ async fn generate_part_audio_inner(
             .db
             .lock()
             .map_err(|_| "Database lock failed.".to_string())?;
-        let saved =
-            db::save_part_audio(&mut connection, &generated).map_err(|error| error.to_string())?;
-        db::delete_part_alignment(
-            &connection,
-            book_id,
-            chapter_index,
-            part_index,
-            &saved.voice,
-        )
-        .map_err(|error| error.to_string())?;
-        saved
+        db::save_part_audio(&mut connection, &generated).map_err(|error| error.to_string())?
     };
+    files.publish(&state.data_dir);
 
-    let alignment_paragraphs = response_paragraphs
-        .iter()
-        .map(|paragraph| GeneratedAudioParagraph {
-            block_index: paragraph.block_index,
-            text_hash: String::new(),
-            audio_path: paragraph.path.clone(),
-            duration_seconds: paragraph.duration_seconds,
-        })
-        .collect::<Vec<_>>();
     let saved = match run_and_store_part_alignment(
         &state,
         book_id,
@@ -435,8 +431,8 @@ async fn generate_part_audio_inner(
         &saved.audio_path,
         saved.duration_seconds,
         &paragraphs,
-        &alignment_paragraphs,
-        &output_dir,
+        &generated.paragraphs,
+        &files.dir,
     )
     .await
     {

@@ -153,18 +153,22 @@ def segment_audio(remote: dict, binding: dict, text: str, speed: float, cache: P
     if remote["engine"] == "kokoro":
         cache_body["pronunciation"] = remote.get("pronunciation_revision", "none")
     key = text_hash(json.dumps(cache_body, sort_keys=True))
-    path = cache / f"{key}.wav"
-    if path.exists():
+    filename = f"{key}.wav"
+    for folder in [cache, *remote.get("legacy_segment_dirs", [])]:
+        candidate = Path(folder) / filename
+        if not candidate.is_file():
+            continue
         try:
-            return read_wav(path.read_bytes())
+            return read_wav(candidate.read_bytes())
         except (ValueError, wave.Error, EOFError):
-            path.unlink()
+            if candidate.parent == cache:
+                candidate.unlink()
     with api_request(remote, "/v1/tts/segment", body) as response:
         if response.headers.get("X-Voice-Version") != binding["voice_version"]:
             raise ValueError("The TTS voice version changed; ask an agent to update the book's voice plan.")
         data = response.read()
     frames = read_wav(data)
-    atomic_write(path, data)
+    atomic_write(cache / filename, data)
     return frames
 
 
@@ -206,7 +210,7 @@ def render(request: dict) -> dict:
             raise ValueError("This book needs an agent-prepared narration plan.")
         narrator = preview_binding(remote)
     output = Path(request["part_output_path"])
-    cache = output.parent / "segments"
+    cache = Path(remote.get("segment_cache_dir", output.parent / "segments"))
     rendered = []
     part_frames = []
     aliases = plan.get("pronunciations", {}).get(remote["engine"], {}) if plan else {}

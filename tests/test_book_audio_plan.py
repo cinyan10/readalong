@@ -29,21 +29,26 @@ class PlanTests(unittest.TestCase):
             plan["blocks"].append({**plan["blocks"][0], "block_index": 2})
             plan_path = root / "plan.json"
             plan_path.write_text(json.dumps(plan))
-            request = {"voice": "id", "speed": 1, "remote": {"engine": "qwen", "plan_path": str(plan_path)},
-                       "part_output_path": str(root / "part.wav"),
-                       "paragraphs": [{"block_index": i, "text": "Hello 😀. Yes.", "output_path": str(root / f"{i}.wav")} for i in (1, 2)]}
+            def request_for(voice, pause):
+                output = root / voice / "render-1"
+                return {"voice": voice, "speed": 1, "paragraph_pause_seconds": pause,
+                        "remote": {"engine": "qwen", "plan_path": str(plan_path), "segment_cache_dir": str(root / "segments")},
+                        "part_output_path": str(output / "part.wav"),
+                        "paragraphs": [{"block_index": i, "text": "Hello 😀. Yes.", "output_path": str(output / f"{i}.wav")} for i in (1, 2)]}
+
             def response(*args):
                 stream = io.BytesIO(wav_bytes(b"\x01\x00" * 2400))
                 stream.headers = {"X-Voice-Version": "test-v1"}
                 return stream
             with patch("remote_generate_part.api_request", side_effect=response) as api:
+                request = request_for("remote-qwen-original", 0.75)
                 first = render(request)
                 calls = api.call_count
-                frames = read_wav((root / "part.wav").read_bytes())
-                paragraph = read_wav((root / "1.wav").read_bytes())
+                frames = read_wav(Path(first["part_path"]).read_bytes())
+                paragraph = read_wav(Path(first["paragraphs"][0]["path"]).read_bytes())
                 pause = bytes(18000 * 2)
                 self.assertEqual(frames, paragraph + pause + paragraph + pause)
-                request["paragraph_pause_seconds"] = 1
+                request = request_for("remote-qwen-longer-pause", 1)
                 second = render(request)
                 self.assertEqual(api.call_count, calls)
                 self.assertAlmostEqual(second["duration_seconds"] - first["duration_seconds"], 0.5)
@@ -51,6 +56,42 @@ class PlanTests(unittest.TestCase):
                     request["paragraph_pause_seconds"] = value
                     with self.assertRaisesRegex(ValueError, "Paragraph pause"):
                         render(request)
+
+    def test_interrupted_render_can_reuse_old_and_new_segments(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            plan_path = root / "plan.json"
+            plan = fixture()
+            plan_path.write_text(json.dumps(plan))
+            old_cache = root / "remote-qwen-old" / "segments"
+            remote = {"engine": "qwen", "plan_path": str(plan_path)}
+            binding = plan["characters"]["amane"]["voices"]["qwen"]
+
+            def response(*args):
+                stream = io.BytesIO(wav_bytes(bytes(4800)))
+                stream.headers = {"X-Voice-Version": "test-v1"}
+                return stream
+
+            with patch("remote_generate_part.api_request", side_effect=response):
+                segment_audio(remote, binding, "Hello 😀.", 1.0, old_cache)
+            remote.update(segment_cache_dir=str(root / "segments"), legacy_segment_dirs=[str(old_cache)])
+            for attempt in (1, 2):
+                output = root / "remote-qwen-new" / f"render-{attempt}"
+                request = {"voice": "remote-qwen-new", "speed": 1, "remote": remote,
+                           "part_output_path": str(output / "part.wav"),
+                           "paragraphs": [{"block_index": 1, "text": "Hello 😀. Yes.", "output_path": str(output / "1.wav")}]}
+                with patch("remote_generate_part.api_request", side_effect=response) as api:
+                    if attempt == 1:
+                        with patch("remote_generate_part.wav_bytes", side_effect=InterruptedError):
+                            with self.assertRaises(InterruptedError):
+                                render(request)
+                        self.assertFalse((output / "part.wav").exists())
+                        self.assertEqual(api.call_count, 1)
+                        self.assertEqual(api.call_args.args[2]["text"], "Yes.")
+                    else:
+                        render(request)
+                        api.assert_not_called()
+                        self.assertTrue((output / "part.wav").is_file())
 
     def test_server_rejection_keeps_structured_detail_and_removes_staging_file(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -114,7 +114,7 @@ fn cli_audio_status(
         .map_err(|e| e.to_string())?;
         let complete = audio
             .as_ref()
-            .is_some_and(|a| Path::new(&a.audio_path).exists())
+            .is_some_and(|a| a.alignment_available && Path::new(&a.audio_path).is_file())
             && cached_audio_matches_current_format(
                 connection,
                 book_id,
@@ -154,6 +154,8 @@ pub fn run_cli(args: Vec<String>) -> Result<(), String> {
     if !data_dir.join("readalong.sqlite3").exists() {
         return Err("Reader database not found. Import a book first or pass --data-dir.".into());
     }
+    // Audio paths are persisted and must survive a different working directory.
+    let data_dir = std::path::absolute(data_dir).map_err(|error| error.to_string())?;
     if options.action == "check" {
         let settings = read_tts_settings(&data_dir)?;
         if settings.url.is_empty() {

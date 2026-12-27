@@ -18,13 +18,15 @@ pub fn get_part_audio(
                 p.duration_seconds,
                 p.updated_at,
                 COALESCE(a.alignment_path, ''),
-                COALESCE(a.last_error, '')
+                COALESCE(a.last_error, ''),
+                COALESCE(a.token_count, 0)
             FROM audio_parts p
             LEFT JOIN audio_alignments a
               ON a.book_id = p.book_id
              AND a.chapter_index = p.chapter_index
              AND a.part_index = p.part_index
              AND a.voice = p.voice
+             AND a.audio_path = p.audio_path
             WHERE p.book_id = ?
               AND p.chapter_index = ?
               AND p.part_index = ?
@@ -34,6 +36,14 @@ pub fn get_part_audio(
             |row| {
                 let alignment_path: String = row.get(8)?;
                 let alignment_error: String = row.get(9)?;
+                let token_count: i64 = row.get(10)?;
+                let alignment_available = !alignment_path.is_empty()
+                    && if token_count > 0 {
+                        Path::new(&alignment_path).is_file()
+                    } else {
+                        // Older workers sometimes saved an empty transcript for spoken text.
+                        read_part_alignment(&alignment_path).is_ok_and(|value| value.is_some())
+                    };
                 Ok(PartAudioPayload {
                     book_id: row.get(0)?,
                     chapter_index: row.get(1)?,
@@ -43,8 +53,7 @@ pub fn get_part_audio(
                     paragraph_count: row.get(5)?,
                     duration_seconds: row.get(6)?,
                     generated_at: row.get(7)?,
-                    alignment_available: !alignment_path.is_empty()
-                        && Path::new(&alignment_path).exists(),
+                    alignment_available,
                     alignment_error: if alignment_error.is_empty() {
                         None
                     } else {
@@ -128,6 +137,14 @@ pub fn save_part_audio(
     let timestamp = now_iso();
     let tx = connection.transaction()?;
 
+    // A replacement may have a different set of paragraphs and different word times.
+    for table in ["audio_paragraphs", "audio_alignments"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE book_id = ? AND chapter_index = ? AND part_index = ? AND voice = ?"),
+            params![audio.book_id, audio.chapter_index, audio.part_index, audio.voice],
+        )?;
+    }
+
     tx.execute(
         r#"
         INSERT INTO audio_parts (
@@ -207,13 +224,14 @@ pub fn get_part_alignment(
     let path: Option<String> = connection
         .query_row(
             r#"
-            SELECT alignment_path
-            FROM audio_alignments
-            WHERE book_id = ?
-              AND chapter_index = ?
-              AND part_index = ?
-              AND voice = ?
-              AND alignment_path != ''
+            SELECT a.alignment_path
+            FROM audio_alignments a
+            JOIN audio_parts p USING (book_id, chapter_index, part_index, voice, audio_path)
+            WHERE a.book_id = ?
+              AND a.chapter_index = ?
+              AND a.part_index = ?
+              AND a.voice = ?
+              AND a.alignment_path != ''
             "#,
             params![book_id, chapter_index, part_index, voice],
             |row| row.get(0),
@@ -222,13 +240,17 @@ pub fn get_part_alignment(
     let Some(path) = path else {
         return Ok(None);
     };
-    if !Path::new(&path).exists() {
+    read_part_alignment(&path)
+}
+
+fn read_part_alignment(path: &str) -> Result<Option<PartAlignmentPayload>> {
+    if !Path::new(path).is_file() {
         return Ok(None);
     }
-    let bytes = fs::read(&path).with_context(|| format!("Unable to read alignment {}", path))?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("Invalid alignment JSON {}", path))
-        .map(Some)
+    let bytes = fs::read(path).with_context(|| format!("Unable to read alignment {}", path))?;
+    let alignment: PartAlignmentPayload = serde_json::from_slice(&bytes)
+        .with_context(|| format!("Invalid alignment JSON {}", path))?;
+    Ok((alignment.source_token_count == 0 || !alignment.tokens.is_empty()).then_some(alignment))
 }
 
 pub fn save_part_alignment(
@@ -301,26 +323,6 @@ pub fn save_part_alignment_error(
             timestamp,
             timestamp
         ],
-    )?;
-    Ok(())
-}
-
-pub fn delete_part_alignment(
-    connection: &Connection,
-    book_id: i64,
-    chapter_index: i64,
-    part_index: i64,
-    voice: &str,
-) -> Result<()> {
-    connection.execute(
-        r#"
-        DELETE FROM audio_alignments
-        WHERE book_id = ?
-          AND chapter_index = ?
-          AND part_index = ?
-          AND voice = ?
-        "#,
-        params![book_id, chapter_index, part_index, voice],
     )?;
     Ok(())
 }

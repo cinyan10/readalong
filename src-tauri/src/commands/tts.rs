@@ -152,14 +152,14 @@ fn tts_revision(
 fn generator_request_json(
     request: &GeneratorRequest,
     data_dir: &Path,
-    book_id: Option<i64>,
+    book_part: Option<(i64, &Path)>,
 ) -> Result<Vec<u8>, String> {
     let mut value = serde_json::to_value(request).map_err(|e| e.to_string())?;
     value["paragraph_pause_seconds"] = PARAGRAPH_SILENCE_SECONDS.into();
     value["cancel_path"] = data_dir.join("audio-generation.stop").to_string_lossy().to_string().into();
     let settings = read_tts_settings(data_dir)?;
     if !settings.url.is_empty() {
-        let plan_path = if let Some(id) = book_id {
+        let plan_path = if let Some((id, _)) = book_part {
             let connection = rusqlite::Connection::open_with_flags(
                 data_dir.join("readalong.sqlite3"),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -179,7 +179,29 @@ fn generator_request_json(
             .and_then(|p| p.parent())
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str());
-        value["remote"] = serde_json::json!({"url":settings.url,"settings_path":data_dir.join("tts-settings.json"),"engine":settings.engine,"plan_path":plan_path,"preview":book_id.is_none(),"book_content_hash":book_content_hash,"transport":"stdio","pronunciation_revision":"kokoro-v1"});
+        value["remote"] = serde_json::json!({
+            "url": settings.url,
+            "settings_path": data_dir.join("tts-settings.json"),
+            "engine": settings.engine,
+            "plan_path": plan_path,
+            "preview": book_part.is_none(),
+            "book_content_hash": book_content_hash,
+            "transport": "stdio",
+            "pronunciation_revision": "kokoro-v1"
+        });
+        if let Some((id, part_dir)) = book_part {
+            let book_dir = data_dir.join("audio").join(format!("book-{id}"));
+            value["remote"]["segment_cache_dir"] = serde_json::json!(book_dir.join("segments"));
+            // Older versions saved interrupted work under the voice of each part.
+            let old_caches = fs::read_dir(part_dir)
+                .map_err(|error| error.to_string())?
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("remote-"))
+                .map(|entry| entry.path().join("segments"))
+                .filter(|dir| dir.is_dir())
+                .collect::<Vec<_>>();
+            value["remote"]["legacy_segment_dirs"] = serde_json::json!(old_caches);
+        }
     }
     serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())
 }
@@ -284,6 +306,7 @@ mod tts_tests {
     fn render_angel_first_chapter() {
         let data = PathBuf::from(std::env::var("HOME").unwrap())
             .join("Library/Application Support/com.cinyan10.readalong");
+        let _job = AudioJobLock::acquire(&data).unwrap();
         let engine = std::env::var("READALONG_TTS_ACCEPTANCE_ENGINE").unwrap_or("qwen".into());
         assert!(["qwen", "kokoro"].contains(&engine.as_str()));
         let mut connection = rusqlite::Connection::open(data.join("readalong.sqlite3")).unwrap();
@@ -306,12 +329,14 @@ mod tts_tests {
             .unwrap();
         let manifest = fs::read(data.join("book-audio").join(hash).join("manifest.json")).unwrap();
         let voice = remote_audio_voice(&engine, &manifest);
-        let output = data
+        let part_dir = data
             .join("audio/book-12")
             .join(format!("chapter-{}", chapter.chapter_index))
-            .join("part-0")
-            .join(&voice);
-        fs::create_dir_all(&output).unwrap();
+            .join("part-0");
+        let voice_dir = part_dir.join(&voice);
+        fs::create_dir_all(&voice_dir).unwrap();
+        let mut files = PendingAudioFiles::create(&voice_dir, "render").unwrap();
+        let output = &files.dir;
         request_paragraphs.push(GeneratorRequestParagraph {
             block_index: title_audio_block_index(chapter.chapter_index),
             text: chapter.title.clone(),
@@ -329,7 +354,7 @@ mod tts_tests {
             paragraphs: request_paragraphs,
         };
         let mut value: serde_json::Value =
-            serde_json::from_slice(&generator_request_json(&request, &data, Some(12)).unwrap())
+            serde_json::from_slice(&generator_request_json(&request, &data, Some((12, &part_dir))).unwrap())
                 .unwrap();
         value["remote"]["engine"] = engine.into();
         let request_path = output.join("request.json");
@@ -389,8 +414,9 @@ mod tts_tests {
             },
         )
         .unwrap();
-        let alignment_request = output.join("alignment-request.json");
-        let alignment_response = output.join("alignment.json");
+        files.publish(&data);
+        let alignment_request = files.dir.join("alignment-request.json");
+        let alignment_response = files.dir.join("alignment.json");
         fs::write(
             &alignment_request,
             serde_json::to_vec_pretty(&alignment).unwrap(),
@@ -434,17 +460,24 @@ mod tts_tests {
         )
         .unwrap();
         assert_ne!(second, audio_voice(&connection, 1).unwrap());
+        let book_dir = root.join("audio/book-1");
+        let part_dir = book_dir.join("chapter-0/part-0");
+        let legacy = part_dir.join("remote-qwen-old/segments");
+        fs::create_dir_all(&legacy).unwrap();
         let request = GeneratorRequest {
+            part_output_path: path_to_string(part_dir.join(&second).join("render-1/part.wav")),
             voice: second,
             speed: 1.0,
-            part_output_path: "unused.wav".into(),
             paragraphs: vec![],
         };
         let json =
-            String::from_utf8(generator_request_json(&request, &root, Some(1)).unwrap()).unwrap();
+            String::from_utf8(generator_request_json(&request, &root, Some((1, &part_dir))).unwrap()).unwrap();
         assert!(!json.contains("test-secret"));
         assert!(json.contains("settings_path"));
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["paragraph_pause_seconds"], 0.75);
+        let payload = serde_json::from_str::<serde_json::Value>(&json).unwrap();
+        assert_eq!(payload["paragraph_pause_seconds"], 0.75);
+        assert_eq!(payload["remote"]["segment_cache_dir"], serde_json::json!(book_dir.join("segments")));
+        assert_eq!(payload["remote"]["legacy_segment_dirs"], serde_json::json!([legacy]));
         assert_ne!(remote_audio_voice("qwen", b"revision two"), format!("remote-qwen-{}", hash_text("revision two")));
         drop(connection);
         fs::remove_dir_all(root).unwrap();

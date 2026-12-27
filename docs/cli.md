@@ -16,7 +16,7 @@ Paragraphs have a 0.75-second pause for breathing room. Spacing changes use a se
 
 Output is JSON. Generation emits one JSON object per progress event, including the chapter, part, paragraph counts, and timestamp. Errors go to stderr and return a nonzero exit code. `status` reports compatible completed parts, the latest saved progress, and the last CLI error. Server rejection details are retained so failures can be diagnosed without a disappearing toast. The token is read from the private settings file and is never included in CLI output.
 
-Paragraph counts and progress percentages describe the current part; `completed_parts` and `total_parts` describe the whole book. Completed audio and word alignment are registered in the same reader database, so the desktop reader can play CLI-generated parts.
+Paragraph counts and progress percentages describe the current part. `completed_parts` and `total_parts` describe the whole book. The CLI counts a part as complete once both the recording and its word timings are available. The desktop library counts playable recordings, including those still waiting for word sync. Rerunning `generate` can finish word sync without rendering compatible audio again.
 
 To leave a render running after closing the terminal:
 

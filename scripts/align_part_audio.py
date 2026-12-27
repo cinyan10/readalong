@@ -7,6 +7,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from book_audio_plan import atomic_write
+
 
 WORD_PATTERN = re.compile(r"[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*")
 
@@ -114,8 +116,11 @@ def main() -> None:
         for token in paragraph["tokens"]
         if str(token.get("normalized_text") or "")
     )
-    if transcript_count and len(all_tokens) < max(20, int(transcript_count * 0.6)):
-        raise RuntimeError(f"Alignment mapped only {len(all_tokens)} of {transcript_count} transcript words.")
+    if len(all_tokens) < 0.6 * max(source_count, transcript_count):
+        raise RuntimeError(
+            f"Alignment matched {len(all_tokens)} words out of {source_count} in the text "
+            f"and {transcript_count} in the transcript."
+        )
     response = {
         "book_id": int(request["book_id"]),
         "chapter_index": int(request["chapter_index"]),
@@ -128,7 +133,7 @@ def main() -> None:
         "transcript_word_count": transcript_count,
         "tokens": all_tokens,
     }
-    args.response.write_text(json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write(args.response, json.dumps(response, ensure_ascii=False, indent=2).encode())
     print(json.dumps(response, ensure_ascii=False))
 
 

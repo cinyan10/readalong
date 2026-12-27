@@ -13,7 +13,7 @@ struct GeneratorRequestParagraph {
     output_path: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct GeneratorResponse {
     voice: String,
     part_path: String,
@@ -21,7 +21,7 @@ struct GeneratorResponse {
     paragraphs: Vec<GeneratorResponseParagraph>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct GeneratorResponseParagraph {
     block_index: i64,
     path: String,
@@ -111,6 +111,68 @@ fn emit_audio_generation_progress(
     }
 }
 
+// Keep the last published files intact until SQLite points at the replacement.
+struct PendingAudioFiles {
+    dir: PathBuf,
+    prefix: &'static str,
+    is_published: bool,
+}
+
+impl PendingAudioFiles {
+    fn create(parent: &Path, prefix: &'static str) -> Result<Self, String> {
+        let stamp = chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .ok_or("Invalid system time.")?;
+        let dir = parent.join(format!("{prefix}-{stamp}"));
+        fs::create_dir(&dir).map_err(|error| error.to_string())?;
+        let files = Self {
+            dir,
+            prefix,
+            is_published: false,
+        };
+        fs::write(files.dir.join(".readalong"), []).map_err(|error| error.to_string())?;
+        Ok(files)
+    }
+
+    fn publish(&mut self, data_dir: &Path) {
+        self.is_published = true;
+        // The generation lock excludes other writers. Clean abandoned runs too, but
+        // never remove old flat layouts, unrelated files, or another voice's cache.
+        let Some(parent) = self.dir.parent() else { return };
+        let (Ok(root), Ok(actual)) = (data_dir.canonicalize(), parent.canonicalize()) else {
+            return;
+        };
+        let Ok(relative) = parent.strip_prefix(data_dir.join("audio")) else {
+            return;
+        };
+        if actual != root.join("audio").join(relative) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(parent) else { return };
+        let prefix = format!("{}-", self.prefix);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path != self.dir
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry.file_name().to_str()
+                    .and_then(|name| name.strip_prefix(&prefix))
+                    .is_some_and(|stamp| stamp.parse::<u64>().is_ok())
+                && path.join(".readalong").is_file()
+            {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
+impl Drop for PendingAudioFiles {
+    fn drop(&mut self) {
+        if !self.is_published {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 async fn run_and_store_part_alignment(
     state: &AppState,
     book_id: i64,
@@ -123,8 +185,9 @@ async fn run_and_store_part_alignment(
     generated_paragraphs: &[GeneratedAudioParagraph],
     output_dir: &Path,
 ) -> Result<PartAlignmentPayload, String> {
-    let request_path = output_dir.join("alignment-request.json");
-    let response_path = output_dir.join("alignment.json");
+    let mut files = PendingAudioFiles::create(output_dir, "alignment")?;
+    let request_path = files.dir.join("alignment-request.json");
+    let response_path = files.dir.join("alignment.json");
     let request = build_alignment_request(
         book_id,
         chapter_index,
@@ -154,6 +217,16 @@ async fn run_and_store_part_alignment(
             .map_err(|error| format!("Unable to read alignment response: {error}"))?,
     )
     .map_err(|error| format!("Invalid alignment response: {error}"))?;
+    if alignment.book_id != book_id
+        || alignment.chapter_index != chapter_index
+        || alignment.part_index != part_index
+        || alignment.voice != voice
+        || alignment.audio_path != audio_path
+        || alignment.tokens.len() != alignment.mapped_token_count
+        || (alignment.source_token_count > 0 && alignment.tokens.is_empty())
+    {
+        return Err("The word alignment does not match this recording.".into());
+    }
 
     let connection = state
         .db
@@ -161,6 +234,8 @@ async fn run_and_store_part_alignment(
         .map_err(|_| "Database lock failed.".to_string())?;
     db::save_part_alignment(&connection, &alignment, &response_path)
         .map_err(|error| error.to_string())?;
+    drop(connection);
+    files.publish(&state.data_dir);
     Ok(alignment)
 }
 
@@ -621,6 +696,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_replacement_preserves_the_published_audio_and_alignment() {
+        let root = std::env::temp_dir().join(format!(
+            "readalong-replacement-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let voice = root.join("audio/book-1/chapter-0/part-0/voice");
+        fs::create_dir_all(voice.join("segments")).unwrap();
+        fs::create_dir(voice.join("render-123")).unwrap();
+        fs::write(voice.join("part.wav"), b"legacy").unwrap();
+        let mut connection = db::connect(&root.join("readalong.sqlite3")).unwrap();
+        connection.execute_batch(
+            "INSERT INTO books (id, slug, title, content_hash, original_filename, stored_path, created_at, updated_at)
+             VALUES (1, 'test', 'Test', 'hash', 'book.epub', 'book.epub', '', '');"
+        ).unwrap();
+        let make_part = |dir: &Path, count: i64| {
+            fs::write(dir.join("part.wav"), b"part").unwrap();
+            GeneratedPartAudio {
+                book_id: 1,
+                chapter_index: 0,
+                part_index: 0,
+                voice: "voice".into(),
+                audio_path: path_to_string(dir.join("part.wav")),
+                duration_seconds: count as f64,
+                paragraphs: (0..count).map(|block_index| {
+                    let path = dir.join(format!("block-{block_index}.wav"));
+                    fs::write(&path, b"paragraph").unwrap();
+                    GeneratedAudioParagraph {
+                        block_index,
+                        text_hash: "hash".into(),
+                        audio_path: path_to_string(path),
+                        duration_seconds: 1.0,
+                    }
+                }).collect(),
+            }
+        };
+        let mut original = PendingAudioFiles::create(&voice, "render").unwrap();
+        let first = make_part(&original.dir, 2);
+        db::save_part_audio(&mut connection, &first).unwrap();
+        original.publish(&root);
+        let mut alignment = PendingAudioFiles::create(&original.dir, "alignment").unwrap();
+        let alignment_path = alignment.dir.join("alignment.json");
+        let mut words = PartAlignmentPayload {
+            book_id: 1,
+            chapter_index: 0,
+            part_index: 0,
+            voice: "voice".into(),
+            audio_path: first.audio_path.clone(),
+            duration_seconds: first.duration_seconds,
+            source_token_count: 1,
+            mapped_token_count: 0,
+            transcript_word_count: 0,
+            tokens: vec![],
+        };
+        fs::write(&alignment_path, serde_json::to_vec(&words).unwrap()).unwrap();
+        db::save_part_alignment(&connection, &words, &alignment_path).unwrap();
+        let empty = db::get_part_audio(&connection, 1, 0, 0, "voice").unwrap().unwrap();
+        assert!(!empty.alignment_available);
+        assert!(db::get_part_alignment(&connection, 1, 0, 0, "voice").unwrap().is_none());
+        words.mapped_token_count = 1;
+        words.transcript_word_count = 1;
+        words.tokens.push(crate::models::AlignmentToken {
+            block_index: 0,
+            token_index: 0,
+            text: "Hello".into(),
+            start_time: 0.0,
+            end_time: 1.0,
+        });
+        fs::write(&alignment_path, serde_json::to_vec(&words).unwrap()).unwrap();
+        db::save_part_alignment(&connection, &words, &alignment_path).unwrap();
+        alignment.publish(&root);
+        {
+            let failed_sync = PendingAudioFiles::create(&original.dir, "alignment").unwrap();
+            fs::write(failed_sync.dir.join("alignment.json"), b"partial").unwrap();
+        }
+        assert_eq!(fs::read(&alignment_path).unwrap(), serde_json::to_vec(&words).unwrap());
+
+        connection.execute_batch(
+            "CREATE TRIGGER reject_paragraph BEFORE INSERT ON audio_paragraphs
+             BEGIN SELECT RAISE(ABORT, 'write failed'); END;"
+        ).unwrap();
+        let failed = PendingAudioFiles::create(&voice, "render").unwrap();
+        let second = make_part(&failed.dir, 1);
+        assert!(db::save_part_audio(&mut connection, &second).is_err());
+        drop(failed);
+        assert!(!Path::new(&second.audio_path).exists());
+        let saved = db::get_part_audio(&connection, 1, 0, 0, "voice").unwrap().unwrap();
+        assert_eq!(saved.audio_path, first.audio_path);
+        assert!(saved.alignment_available);
+        assert_eq!(db::generated_audio_paragraphs(&connection, 1, 0, 0, "voice").unwrap().len(), 2);
+
+        connection.execute_batch("DROP TRIGGER reject_paragraph").unwrap();
+        let mut replacement = PendingAudioFiles::create(&voice, "render").unwrap();
+        let third = make_part(&replacement.dir, 1);
+        db::save_part_audio(&mut connection, &third).unwrap();
+        let saved = db::get_part_audio(&connection, 1, 0, 0, "voice").unwrap().unwrap();
+        assert_eq!(saved.audio_path, third.audio_path);
+        assert!(!saved.alignment_available);
+        assert_eq!(db::generated_audio_paragraphs(&connection, 1, 0, 0, "voice").unwrap().len(), 1);
+        replacement.publish(&root);
+        assert!(!original.dir.exists());
+        assert!(Path::new(&third.audio_path).is_file());
+        assert!(voice.join("segments").is_dir());
+        assert!(voice.join("render-123").is_dir());
+        assert_eq!(fs::read(voice.join("part.wav")).unwrap(), b"legacy");
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn title_audio_segment_offsets_body_alignment() {
         let paragraphs = vec![
             GeneratedAudioParagraph {
@@ -781,6 +966,21 @@ mod tests {
         save_current_test_part(&connection, &root, 0, "1 One", 0, "First readable paragraph.", true);
         populate_book_audio_availability(&connection, &mut book).expect("partial availability");
         assert_eq!((book.audio_generated_parts, book.audio_total_parts), (1, 2));
+        // The library shows playable recordings. CLI completion also requires word sync.
+        let status = || cli_audio_status(&connection, &root, 1, DEFAULT_AUDIO_SPEED).unwrap();
+        assert_eq!(status()["completed_parts"], 0);
+        let timings = root.join("alignment.json");
+        fs::write(&timings, b"{}").unwrap();
+        connection.execute(
+            "INSERT INTO audio_alignments (book_id, chapter_index, part_index, voice, audio_path,
+                    alignment_path, token_count, created_at, updated_at)
+             SELECT book_id, chapter_index, part_index, voice, audio_path, ?, 3, '', ''
+             FROM audio_parts WHERE book_id = 1 AND chapter_index = 0",
+            [timings.to_string_lossy()],
+        ).unwrap();
+        assert_eq!(status()["completed_parts"], 1);
+        fs::remove_file(timings).unwrap();
+        assert_eq!(status()["completed_parts"], 0);
 
         save_current_test_part(&connection, &root, 1, "2 Two", 1, "Second readable paragraph.", false);
         populate_book_audio_availability(&connection, &mut book).expect("missing file availability");
